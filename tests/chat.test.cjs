@@ -6,7 +6,7 @@ const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
 const stub={Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
   PluginSettingTab:class{},Modal:class{},MarkdownView:class{},setIcon(){},Notice:class{}};
 const api=new Function('require','module',source+
-  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures};')
+  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary};')
   (id=>id==='obsidian'?stub:require(id),{});
 const note={basename:'样本',path:'notes/test.md',extension:'md'};
 const a={path:'img/截图 1.png',extension:'png',stat:{mtime:1}};
@@ -273,11 +273,11 @@ test('sidebar sends seven actual image parts on first turn and follow-up via bot
     plugin.settings={provider:'custom',profiles:{custom:{base,model:'vision',api:mode}}};
     const panel=new api.Panel({app:plugin.app,root:new NodeStub()},plugin);
     await panel.onOpen();
-    const before=calls.length;
+    assert.equal(calls.length,mode==='responses'?0:7);
     for(const question of ['逐图讲解','图 4 的结论是什么？']){
       panel.input.value=question;
       await panel.execute(false);
-      assert.equal(calls.length,before+7);
+      assert.equal(calls.length,7);
       assert.equal(panel.log.children.at(-2).lastElementChild.title,'附图 7 张');
       const req=wire.at(-1);
       const resp=mode==='responses';
@@ -298,4 +298,119 @@ test('sidebar sends seven actual image parts on first turn and follow-up via bot
     await panel.onClose();
   }
   assert.equal(wire.length,4);
+});
+
+function noteHost(images=[],match=async()=>undefined,source=note.path){
+  const view={file:{path:source},contentEl:{
+    ownerDocument:{defaultView:{caches:{match}}},querySelectorAll:()=>images
+  }};
+  return {...app,workspace:{getLeavesOfType:()=>[{view}]}};
+}
+const displayed=src=>({complete:true,src,currentSrc:src,naturalWidth:1600,naturalHeight:900,width:80,height:45});
+const makeNote=(host,urls)=>api.parseNote(host,note,urls.map(url=>'![]('+url+')').join(' '));
+const getPictures=(host,n,web=false,signal=new AbortController().signal)=>api.prepare(host,n,web,signal,()=>{});
+test('readable current note wins over memory; displayed and Cache Storage hits make zero network calls',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const urls=Array.from({length:7},(_,i)=>'https://cdn.example/view?q='+i);
+  const lookups=[];
+  const host=noteHost(urls.slice(0,4).map(displayed),async key=>{lookups.push(key);return new Response(png);});
+  const n=makeNote(host,urls);
+  api.rememberImage(api.imageSession(host),urls[0],'unusable-old-content');
+  const preview=await api.loadPictures(host,n,false,new AbortController().signal,()=>{},true);
+  assert.deepEqual(preview.failures,[]);
+  assert.deepEqual(lookups,urls.slice(4));
+  assert.deepEqual(n.images.map(i=>i.origin),[...Array(4).fill('笔记已显示'),...Array(3).fill('应用缓存')]);
+  const exported=await getPictures(host,n,true);
+  const chat=await getPictures(host,n);
+  assert.equal(exported.pictures.length,7);assert.equal(chat.pictures.length,7);
+  assert.equal(api.imageSummary(n),'复用 7 · 下载 0');
+  assert.equal(calls.length,0);
+});
+test('tainted canvas tries application cache, then downloads only the missing image',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const create=global.document.createElement;
+  global.document.createElement=()=>{
+    const c=create();const ctx=c.getContext();let tainted=false;
+    ctx.drawImage=img=>{tainted=!!img.currentSrc;};
+    c.getContext=()=>ctx;
+    const read=c.toDataURL;
+    c.toDataURL=()=>{if(tainted)throw new DOMException('blocked','SecurityError');return read();};
+    return c;
+  };
+  const urls=['https://cdn.example/visible','https://cdn.example/missing'];
+  const host=noteHost(urls.map(displayed),async k=>k===urls[0]?new Response(png):new Response('invalid'));
+  const n=makeNote(host,urls);
+  await getPictures(host,n);
+  assert.deepEqual(calls,['/missing']);
+  assert.equal(n.images[0].origin,'应用缓存');assert.equal(n.images[1].origin,'联网下载');
+  assert.equal(api.imageSummary(n),'复用 1 · 下载 1');
+});
+test('only-cache misses do not make requests; cancelled or hidden images are not loaded',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const urls=['https://cdn.example/photo?token=a','https://cdn.example/photo?token=b'];
+  const host=noteHost([displayed(urls[0]),{...displayed(urls[1]),complete:false}]);
+  const n=makeNote(host,urls);n.cacheOnly=true;
+  await assert.rejects(getPictures(host,n),/图 2.*仅用缓存/);
+  assert.equal(calls.length,0);
+  n.images[1].enabled=false;
+  assert.equal((await getPictures(host,n,true)).pictures.length,1);
+  n.images[1].enabled=true;n.cacheOnly=false;
+  await getPictures(host,n);assert.deepEqual(calls,['/photo?token=b']);
+  const unrelated=noteHost([displayed(urls[0])],undefined,'another.md');
+  const u=makeNote(unrelated,[urls[0]]);u.cacheOnly=true;
+  await assert.rejects(getPictures(unrelated,u),/仅用缓存/);
+  assert.equal(calls.length,1);
+});
+test('session cache separates query strings, app instances, replacements and fresh numbering',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const host=noteHost(),other=noteHost();
+  const urls=['https://cdn.example/img?sig=A','https://cdn.example/img?sig=B'];
+  const initial=makeNote(host,urls);
+  initial.images[1].replacement=new Blob([png],{type:'image/png'});
+  initial.images[1].substituted=true;
+  await getPictures(host,initial);
+  const reversed=makeNote(host,[...urls].reverse());
+  const out=await getPictures(host,reversed,true);
+  assert.equal(reversed.images[1].origin,'会话缓存');assert.equal(out.pictures[1].number,2);
+  assert.deepEqual(calls,['/img?sig=A','/img?sig=B']);
+  const copy=makeNote(other,urls);copy.cacheOnly=true;
+  await assert.rejects(getPictures(other,copy),/仅用缓存/);
+  const state=api.imageSession(host);
+  state.images.get(urls[0]).expires=Date.now()-1;
+  assert.equal(api.sessionImage(state,urls[0]),undefined);
+  for(let i=0;i<150;i++)api.rememberImage(state,'key'+i,'data');
+  assert.equal(state.images.size,128);assert.equal(state.bytes,128*4);
+});
+test('overlapping preview and export share an image request, cancellation is per caller',async t=>{
+  canvasStub(t);
+  let finish,started;
+  const pending=new Promise(ok=>started=ok);
+  const calls=await imageFixture(t,(_req,res)=>{finish=()=>res.end(png);started();});
+  const host=noteHost(),urls=['https://cdn.example/shared'];
+  const ctrl=new AbortController();
+  const preview=getPictures(host,makeNote(host,urls),false,ctrl.signal);
+  const exported=getPictures(host,makeNote(host,urls),true);
+  await pending;
+  ctrl.abort();finish();
+  await assert.rejects(preview,{name:'AbortError'});
+  assert.equal((await exported).pictures.length,1);
+  assert.deepEqual(calls,['/shared']);
+  assert.equal(api.imageSession(host).pending.size,0);
+});
+
+test('waits for an already loading visible image without initiating another load',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const key='https://cdn.example/slow';
+  const img=Object.assign(new EventTarget(),displayed(key),{complete:false,isConnected:true,getClientRects:()=>[{}]});
+  const host=noteHost([img]),n=makeNote(host,[key]);
+  const pending=getPictures(host,n);
+  setImmediate(()=>{img.complete=true;img.dispatchEvent(new Event('load'));});
+  assert.equal((await pending).pictures.length,1);
+  assert.equal(n.images[0].origin,'笔记已显示');
+  assert.equal(calls.length,0);
 });

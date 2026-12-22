@@ -50,3 +50,4 @@
   .mc-compose .mc-row button {font-size:11px;padding:4px}
   .mc-compose .mc-icon {display:none}
 }
+.mc-cache-only {display:inline-flex;align-items:center;gap:4px;flex:none;font-size:var(--font-ui-smaller);color:var(--text-muted);cursor:pointer}

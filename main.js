@@ -145,7 +145,7 @@ function openImage(url,signal) {
     const req=require(url.protocol==='https:'?'https':'http').get(url,{
       signal,agent:false,lookup:imageLookup,
       headers:{'Accept':'image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.1',
-        'User-Agent':'MarginChat/1.1 (Obsidian desktop)'}
+        'User-Agent':'MarginChat/1.2 (Obsidian desktop)'}
     },resolve);
     req.on('error',reject);
   });
@@ -192,10 +192,179 @@ async function downloadImage(input,signal) {
     throw e;
   } finally {clearTimeout(timeout);signal.removeEventListener('abort',cancel);}
 }
-async function sourceBlob(app,item,signal){
+// Host cache lookups never initiate a new resource load. Keep the browser's
+// same-origin restrictions; do not touch Chromium's private disk-cache files.
+const imageSessions=new WeakMap();
+const SESSION_BYTES=64*1024*1024, SESSION_AGE=30*60*1000;
+function imageSession(app){
+  let state=imageSessions.get(app);
+  if(!state){
+    state={images:new Map(),pending:new Map(),bytes:0};
+    imageSessions.set(app,state);
+  }
+  return state;
+}
+function forgetImage(state,key){
+  const old=state.images.get(key);
+  if(old){state.bytes-=old.url.length;state.images.delete(key);}
+}
+function rememberImage(state,key,url){
+  forgetImage(state,key);
+  if(url.length>SESSION_BYTES)return;
+  state.images.set(key,{url,expires:Date.now()+SESSION_AGE});
+  state.bytes+=url.length;
+  while(state.images.size>128||state.bytes>SESSION_BYTES)
+    forgetImage(state,state.images.keys().next().value);
+}
+function sessionImage(state,key){
+  const entry=state.images.get(key);
+  if(!entry)return;
+  if(entry.expires<=Date.now()){forgetImage(state,key);return;}
+  state.images.delete(key);state.images.set(key,entry);
+  return entry.url;
+}
+function hostImages(app,note){
+  const rendered=new Map(), windows=new Set();
+  if(typeof window!=='undefined')windows.add(window);
+  const wanted=new Set(note?.images.filter(i=>i.remote&&i.enabled&&!i.cached&&!i.substituted).map(i=>i.remote));
+  if(!wanted.size)return {rendered,windows};
+  for(const leaf of app.workspace?.getLeavesOfType?.('markdown')||[]){
+    const view=leaf.view;
+    if(view?.file?.path!==note.source || !view.contentEl?.querySelectorAll)continue;
+    const win=view.contentEl.ownerDocument?.defaultView;
+    if(win)windows.add(win);
+    for(const img of view.contentEl.querySelectorAll('img')){
+      const key=displayedURL(img);
+      if(!wanted.has(key))continue;
+      if(!rendered.has(key))rendered.set(key,[]);
+      rendered.get(key).push(img);
+    }
+  }
+  return {rendered,windows};
+}
+function displayedURL(img){
+  // currentSrc is the resource actually displayed, which can differ from src.
+  // Only use an original-source attribute when the displayed file is a blob.
+  try{
+    let url=img.currentSrc||img.src;
+    if(url?.startsWith('blob:'))url=img.getAttribute('data-src')||img.closest('.external-embed[src]')?.getAttribute('src');
+    return imageURL(url?.startsWith('//')?'https:'+url:url).href;
+  } catch {return null;}
+}
+async function encodedImage(blob,signal){
+  signal.throwIfAborted();
+  const bitmap=await createImageBitmap(blob);
+  try{
+    signal.throwIfAborted();
+    return renderImage(bitmap,0,false,/^image\/(png|bmp)$/i.test(blob.type)).url;
+  } finally {bitmap.close();}
+}
+// A visible image can still be decoding when the user clicks Send. Give its
+// existing load a short head start without creating an Image or changing src.
+function waitForVisibleImage(img,signal){
+  if(img.complete||!img.isConnected||!img.getClientRects?.().length)return;
+  return new Promise(resolve=>{
+    const done=()=>{
+      clearTimeout(timer);
+      signal.removeEventListener('abort',done);
+      img.removeEventListener('load',done);
+      img.removeEventListener('error',done);
+      resolve();
+    };
+    const timer=setTimeout(done,1000);
+    signal.addEventListener('abort',done,{once:true});
+    img.addEventListener('load',done,{once:true});
+    img.addEventListener('error',done,{once:true});
+    if(img.complete||signal.aborted)done();
+  });
+}
+async function browserImage(host,key,signal){
+  for(const img of host.rendered.get(key)||[]){
+    signal.throwIfAborted();
+    if(!img.complete)await waitForVisibleImage(img,signal);
+    signal.throwIfAborted();
+    if(!img.complete||!img.naturalWidth||!img.naturalHeight||displayedURL(img)!==key)continue;
+    try{
+      // Reading via canvas may throw SecurityError for cross-origin images.
+      return {url:renderImage(img,0,false,true).url,origin:'笔记已显示'};
+    } catch { /* Try other copies, then the host's readable Cache Storage. */ }
+  }
+  for(const win of host.windows){
+    signal.throwIfAborted();
+    try{
+      // CacheStorage.match is a local-only lookup. This is separate from the
+      // HTTP cache. fetch(force-cache) would be allowed to contact the server.
+      const res=await win.caches?.match(key);
+      signal.throwIfAborted();
+      if(!res||res.status!==200||res.type==='opaque'||!res.body||
+         Number(res.headers.get('content-length'))>IMAGE_LIMIT)continue;
+      const reader=res.body.getReader();
+      const chunks=[];let size=0;
+      try{
+        while(true){
+          signal.throwIfAborted();
+          const {done,value}=await reader.read();
+          if(done)break;
+          size+=value.byteLength;
+          if(size>IMAGE_LIMIT)throw Error('缓存图片过大');
+          chunks.push(Buffer.from(value));
+        }
+      } finally {await reader.cancel().catch(()=>{});}
+      const bytes=Buffer.concat(chunks,size);
+      const blob=new Blob([bytes],{type:'image/'+rasterType(bytes)});
+      return {url:await encodedImage(blob,signal),origin:'应用缓存'};
+    } catch {signal.throwIfAborted();}
+  }
+}
+// Coalesce concurrent downloads. Cancelling a preview does not cancel a send
+// that is waiting on the same URL. Last subscriber leaving aborts the request.
+function sharedDownload(state,key,signal){
+  signal.throwIfAborted();
+  let task=state.pending.get(key);
+  if(!task){
+    const ctrl=new AbortController();
+    task={ctrl,users:0};
+    state.pending.set(key,task);
+    task.promise=downloadImage(key,ctrl.signal)
+      .then(blob=>encodedImage(blob,ctrl.signal))
+      .then(url=>{rememberImage(state,key,url);return url;})
+      .finally(()=>{if(state.pending.get(key)===task)state.pending.delete(key);});
+  }
+  const origin=task.users?'共享下载':'联网下载';
+  task.users++;
+  return new Promise((resolve,reject)=>{
+    const stop=()=>reject(signal.reason||Error('已取消'));
+    signal.addEventListener('abort',stop,{once:true});
+    task.promise.then(url=>resolve({url,origin}),reject).finally(()=>signal.removeEventListener('abort',stop));
+  }).finally(()=>{
+    if(--task.users===0&&state.pending.get(key)===task){
+      state.pending.delete(key);task.ctrl.abort();
+    }
+  });
+}
+async function resolveRemote(app,note,key,signal,host){
+  const state=imageSession(app);
+  // Always prefer the current note's rendered pixels when available.
+  const local=await browserImage(host,key,signal);
+  signal.throwIfAborted();
+  if(local){rememberImage(state,key,local.url);return local;}
+  const url=sessionImage(state,key);
+  if(url)return {url,origin:'会话缓存'};
+  if(note.cacheOnly)throw Error('没有可读取的缓存。取消「仅用缓存」后重试，或选择本地图片。');
+  return sharedDownload(state,key,signal);
+}
+function imageSummary(note){
+  const rows=note?.images.filter(x=>x.enabled&&x.remote&&!x.substituted)||[];
+  if(!rows.length)return '';
+  const ready=rows.filter(x=>x.cached);
+  const online=ready.filter(x=>x.origin==='联网下载'||x.origin==='共享下载').length;
+  const totals='复用 '+(ready.length-online)+' · 下载 '+online;
+  return ready.length===rows.length?totals:'外链图 '+ready.length+'/'+rows.length+' · '+(ready.length?totals:'优先使用缓存');
+}
+
+async function sourceBlob(app,item){
   if(item.replacement)return item.replacement;
   if(item.manual)throw Error('请选择本地原图');
-  if(item.remote)return downloadImage(item.remote,signal);
   const file=item.file;
   if(file.path!==item.path || file.stat.mtime!==item.mtime || app.vault.getAbstractFileByPath(item.path)!==file)
     throw Error('图片已变化，请重新载入笔记。');
@@ -203,8 +372,9 @@ async function sourceBlob(app,item,signal){
   return new Blob([await app.vault.readBinary(file)],{type:'image/'+file.extension.toLowerCase().replace('jpg','jpeg')});
 }
 function renderImage(bitmap,number,web,lossless) {
-  const scale=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));
-  const w=Math.max(1,Math.round(bitmap.width*scale)), h=Math.max(1,Math.round(bitmap.height*scale));
+  const width=bitmap.naturalWidth||bitmap.width, height=bitmap.naturalHeight||bitmap.height;
+  const scale=Math.min(1,2048/Math.max(width,height));
+  const w=Math.max(1,Math.round(width*scale)), h=Math.max(1,Math.round(height*scale));
   const bar=web?44:0;
   const c=document.createElement('canvas');
   c.width=web?Math.max(176,w):w;c.height=h+bar;
@@ -222,40 +392,43 @@ function renderImage(bitmap,number,web,lossless) {
     return {number,url};
   } finally {c.width=c.height=0;}
 }
-async function imageData(app,note,item,number,web,signal) {
-  const cached=item.cached;
-  if(cached&&!web)return cached;
-  const blob=cached?new Blob([Buffer.from(cached.url.split(',')[1],'base64')],{
-    type:cached.url.startsWith('data:image/png')?'image/png':'image/jpeg'
-  }):await sourceBlob(app,item,signal);
+async function imageData(app,note,item,number,web,signal,host){
+  signal.throwIfAborted();
+  if(!item.file&&!item.cached){
+    const result=item.remote&&!item.replacement
+      ?await resolveRemote(app,note,item.remote,signal,host||hostImages(app,note))
+      :{url:await encodedImage(await sourceBlob(app,item),signal),origin:'本地补图'};
+    signal.throwIfAborted();
+    const bytes=note.images.reduce((n,x)=>n+(x.cached?.url.length||0),0);
+    if(bytes+result.url.length>4*MAX_BYTES)throw Error('图片缓存已满，请用选区分批处理');
+    // The shared cache holds bytes only. Figure numbers belong to this note.
+    item.cached={number,url:result.url};
+    item.origin=result.origin;
+    item.replacement=null;
+  }
+  if(item.cached&&!web)return item.cached;
+  const blob=item.cached?new Blob([Buffer.from(item.cached.url.split(',')[1],'base64')],{
+    type:item.cached.url.startsWith('data:image/png')?'image/png':'image/jpeg'
+  }):await sourceBlob(app,item);
   signal.throwIfAborted();
   const bitmap=await createImageBitmap(blob);
-  try {
+  try{
     signal.throwIfAborted();
-    const lossless=/^image\/(png|bmp)$/i.test(blob.type);
-    if(!cached && !item.file){
-      const picture=renderImage(bitmap,number,false,lossless);
-      const bytes=note.images.reduce((n,x)=>n+(x.cached?.url.length||0),0);
-      if(bytes+picture.url.length>4*MAX_BYTES)throw Error('图片缓存已满，请用选区分批处理');
-      item.cached=picture;
-      item.replacement=null;
-      if(!web)return picture;
-    }
-    return renderImage(bitmap,number,web,lossless);
+    return renderImage(bitmap,number,web,/^image\/(png|bmp)$/i.test(blob.type));
   } finally {bitmap.close();}
 }
 // Bounded parallelism, fixed output order. Individual failures stay visible and retryable.
 async function loadPictures(app,note,web,signal,progress,preview=false,onItem=()=>{}) {
   const jobs=(note?.images||[]).map((item,i)=>({item,i})).filter(j=>j.item.enabled&&(!preview||!j.item.file));
-  const pictures=[],failures=[];
+  const pictures=[],failures=[],host=hostImages(app,note);
   let cursor=0,total=0,limit=false;
   async function worker(){
     while(cursor<jobs.length && !limit){
       signal.throwIfAborted();
       const {item,i}=jobs[cursor++];
-      progress((item.remote&&!item.cached?'下载':'处理')+'图 '+(i+1)+' · '+cursor+'/'+jobs.length);
+      progress((item.remote&&!item.cached?'读取':'处理')+'图 '+(i+1)+' · '+cursor+'/'+jobs.length);
       try {
-        const picture=await imageData(app,note,item,i+1,web,signal);
+        const picture=await imageData(app,note,item,i+1,web,signal,host);
         total+=picture.url.length;
         if(total>(web||preview?4:1)*MAX_BYTES)limit=true;
         pictures[i]=picture;item.error='';
@@ -491,6 +664,7 @@ class Preview extends Modal {
     row.replaceChildren();
     el(row,'h4','','图 '+(i+1)+' · '+(item.substituted?'本地补图':item.path));
     if(item.enabled){
+      if(item.cached&&item.origin)hint(row,'图片来源 · '+item.origin);
       if(item.error)el(row,'div','mc-warning',item.error);
       if(item.file||item.cached){
         const pic=el(row,'img','mc-large');pic.alt='图 '+(i+1);
@@ -500,7 +674,7 @@ class Preview extends Modal {
     if(this.locked)return;
     const bar=el(row,'div','mc-row');
     if(!item.file&&item.enabled){
-      if(item.error&&item.remote)button(bar,'重试外链',()=>{
+      if(item.error&&item.remote)button(bar,'重试',()=>{
         item.replacement=null;item.substituted=false;return this.load(i);
       });
       const input=el(row,'input');input.type='file';input.hidden=true;input.accept='image/png,image/jpeg,image/webp,image/bmp,image/gif,image/avif';
@@ -555,10 +729,11 @@ class AttachedImages extends Modal {
   }
 }
 class Exported extends Modal {
-  constructor(app,dir,count){super(app);this.dir=dir;this.count=count;}
+  constructor(app,dir,count,summary){super(app);this.dir=dir;this.count=count;this.summary=summary;}
   onOpen(){
     this.titleEl.textContent='图文已导出';
     const root=this.contentEl;
+    if(this.summary)hint(root,'本次笔记快照 · '+this.summary);
     el(root,'p','','在文件夹中全选正文和 '+this.count+' 张图，一起拖入 ChatGPT 输入框。图片顶部的编号对应正文图号。');
     const input=el(root,'input','mc-path');input.value=this.dir;input.readOnly=true;input.onclick=()=>input.select();
     const row=el(root,'div','mc-row');
@@ -630,7 +805,7 @@ class Panel extends ItemView {
     const title=el(row,'strong','mc-title',n.title); title.title=n.source;
     button(row,'预览正文与配图',()=>new Preview(this.app,n,()=>{if(this.note===n)this.drawContext();},!!this.bundle).open(),'mc-flat mc-square','eye');
     if(!this.bundle){
-      button(row,'重新载入当前笔记',()=>{const draft=this.input.value;this.reset(this.plugin.capture(true));this.input.value=draft;},'mc-flat mc-square','refresh-cw');
+      button(row,'重新载入当前笔记',()=>{const draft=this.input.value,fresh=this.plugin.capture(true);fresh.cacheOnly=n.cacheOnly;this.reset(fresh);this.input.value=draft;},'mc-flat mc-square','refresh-cw');
       button(row,'移除笔记',()=>{const draft=this.input.value;this.reset(null);this.input.value=draft;},'mc-flat mc-square','x');
     }
     const stats=el(box,'div','mc-row');
@@ -646,6 +821,7 @@ class Panel extends ItemView {
       for(const [i,item] of n.images.entries()){
         const tile=el(strip,'button','mc-thumb'); tile.type='button';
         tile.disabled=!!this.bundle;tile.title='图 '+(i+1)+' · '+item.path;
+        if(item.cached&&item.origin)tile.title+=' · '+item.origin;
         tile.setAttribute('aria-label',tile.title);tile.setAttribute('aria-pressed',String(item.enabled));
         if(item.file||item.cached){
           const img=el(tile,'img');img.loading='lazy';img.src=item.file?this.app.vault.getResourcePath(item.file):item.cached.url;
@@ -656,10 +832,17 @@ class Panel extends ItemView {
         tile.onclick=()=>{const offset=strip.scrollLeft;item.enabled=!item.enabled;this.drawContext();this.context.querySelector('.mc-strip').scrollLeft=offset;};
       }
     }
-    const remote=n.images.filter(x=>x.enabled&&x.remote&&!x.substituted);
-    if(remote.length){
-      const count=remote.filter(x=>x.cached).length;
-      hint(box,'外链图 '+count+'/'+remote.length+' 已就绪'+(count<remote.length?' · 预览、导出或发送时下载':''));
+    const summary=imageSummary(n);
+    if(summary){
+      const sources=el(box,'div','mc-row');
+      hint(sources,summary);
+      if(!this.bundle){
+        const option=el(sources,'label','mc-cache-only');
+        option.title='只限制图片来源。勾选后不访问外部图床，发送问题仍会调用所选模型。';
+        const check=el(option,'input');check.type='checkbox';check.checked=!!n.cacheOnly;
+        check.onchange=()=>{n.cacheOnly=check.checked;};
+        el(option,'span','','仅用缓存');
+      }
     }
     const failed=n.images.filter(x=>x.enabled&&(x.error||(x.manual&&!x.cached)));
     if(failed.length)el(box,'div','mc-warning',failed.length+' 张图待处理 · 点眼睛重试或补图');
@@ -711,7 +894,7 @@ class Panel extends ItemView {
       if(web){
         progress('正在写入本地目录…');
         const dir=await exportFiles(bundle,question);
-        new Exported(this.app,dir,bundle.pictures.length).open();return;
+        new Exported(this.app,dir,bundle.pictures.length,imageSummary(this.note)).open();return;
       }
       this.start.hidden=true;
       mine=this.bubble('我',question);this.input.value='';
@@ -751,6 +934,12 @@ class MarginChat extends Plugin {
     this.registerView(TYPE,leaf=>new Panel(leaf,this));
     this.addSettingTab(new Preferences(this));
     this.addRibbonIcon('messages-square','打开 Margin Chat',()=>this.show());
+    this.register(()=>imageSessions.delete(this.app));
+    this.addCommand({id:'clear-image-cache',name:'清空外链图片会话缓存',callback:()=>{
+      const state=imageSession(this.app);
+      state.images.clear();state.bytes=0;
+      new Notice('已清空会话缓存。当前对话的图片仍保留。');
+    }});
     this.addCommand({id:'open',name:'打开对话侧栏',callback:()=>this.show()});
     this.addCommand({id:'attach',name:'用当前笔记新建对话',callback:()=>this.show(this.capture())});
     this.addCommand({id:'selection',name:'用选区和配图新建对话',editorCallback:(editor,view)=>{
@@ -760,13 +949,13 @@ class MarginChat extends Plugin {
     this.addCommand({id:'export',name:'直接导出当前笔记与配图给 ChatGPT',callback:async()=>{
       try{
         const note=this.capture(true);
-        if(!confirm('将「'+note.title+'」正文和 '+note.images.length+' 张图导出到本地临时文件夹？其中 '+note.images.filter(i=>i.remote).length+' 张外链图将联网下载。跳过 '+note.issues.length+' 处嵌入。'))return;
+        if(!confirm('将「'+note.title+'」正文和 '+note.images.length+' 张图导出到本地临时文件夹？其中 '+note.images.filter(i=>i.remote).length+' 张外链图优先读取缓存，未命中时联网下载。跳过 '+note.issues.length+' 处嵌入。'))return;
         const status=new Notice('准备图文…',0);
         let bundle;
         try{bundle=await prepare(this.app,note,true,new AbortController().signal,t=>status.setMessage(t));}
         catch(e){await this.show(note);throw e;}
         finally{status.hide();}
-        new Exported(this.app,await exportFiles(bundle,''),bundle.pictures.length).open();
+        new Exported(this.app,await exportFiles(bundle,''),bundle.pictures.length,imageSummary(note)).open();
       }catch(e){new Notice(e.message,6500);}
     }});
   }
