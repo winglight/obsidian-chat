@@ -6,7 +6,7 @@ const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
 const stub={Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
   PluginSettingTab:class{},Modal:class{},MarkdownView:class{},setIcon(){},Notice:class{}};
 const api=new Function('require','module',source+
-  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile};')
+  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures};')
   (id=>id==='obsidian'?stub:require(id),{});
 const note={basename:'样本',path:'notes/test.md',extension:'md'};
 const a={path:'img/截图 1.png',extension:'png',stat:{mtime:1}};
@@ -25,7 +25,7 @@ test('wiki, encoded spaces, markdown parentheses, dimensions and deduplication',
 test('code, comments and unsupported embeds',()=>{
   const n=api.parseNote(app,note,'%%hidden%%\n<!--omit-->\n~~~js\n![[截图 1.png]]\n~~~\n' +
    '\x60![[截图 1.png]]\x60\n![x](https://example.invalid/r.png?token=secret) ![[a.pdf]] ![[失踪.jpg]]');
-  assert.equal(n.images.length,0);assert.equal(n.issues.length,3);
+  assert.equal(n.images.length,1);assert.equal(n.images[0].path,'example.invalid');assert.equal(n.issues.length,2);
   assert.doesNotMatch(api.bodyText(n),/hidden|omit|secret/);
 });
 test('changed files fail closed and excluded images are never read',async()=>{
@@ -144,4 +144,158 @@ test('an HTTP redirect does not forward the authorization header',async t=>{
   const base=await server(t,(_req,res)=>{res.writeHead(307,{Location:target});res.end();});
   await assert.rejects(api.request({base,api:'chat'},'unit-test',{},new AbortController().signal,()=>{}),/307/);
   assert.equal(hits,0);
+});
+
+test('mixed remote embeds preserve signed queries, alt text and stable numbering',()=>{
+  const n=api.parseNote(app,note,'![图解](https://media.example/image?sig=A%2FB%3D&format=jpg&name=large) '+
+    '![[截图 1.png]] <img data-src="//cdn.example/path?a=1&amp;b=2" alt="页面图"> '+
+    '![[https://cdn.example/path?a=1&b=2|200]] ![图解](https://media.example/image?sig=A%2FB%3D&format=jpg&name=large#v2)');
+  assert.equal(n.images.length,3);assert.deepEqual(n.issues,[]);
+  assert.equal(n.images[0].remote,'https://media.example/image?sig=A%2FB%3D&format=jpg&name=large');
+  assert.equal(n.images[2].remote,'https://cdn.example/path?a=1&b=2');
+  assert.equal(api.bodyText(n),'# 样本\n\n【图 1 · 图解】 【图 2】 【图 3 · 页面图】 【图 3】 【图 1 · 图解】');
+});
+test('remote image rules apply to IP literals, DNS answers and redirect targets',async t=>{
+  for(const s of ['http://127.1/','http://[::1]/','http://[::ffff:7f00:1]/','file:///tmp/a.png','http://192.168.1.2','http://169.254.169.254','https://user:pass@site.example/img','https://localhost./']){
+    assert.throws(()=>api.imageURL(s));
+  }
+  assert.throws(()=>api.imageURL('http://cdn.example/img',new URL('https://cdn.example/image')));
+  const dns=require('node:dns');
+  t.mock.method(dns,'lookup',(_host,_options,cb)=>cb(null,[{address:'10.0.0.2',family:4},{address:'1.1.1.1',family:4}]));
+  const list=await new Promise((ok,fail)=>api.imageLookup('cdn.example',{all:true},(e,a)=>e?fail(e):ok(a)));
+  assert.deepEqual(list,[{address:'1.1.1.1',family:4}]);
+});
+const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+// Only the test transport remaps the fake CDN to a local HTTP fixture.
+async function imageFixture(t,handler){
+  const calls=[];
+  const base=await server(t,(req,res)=>{calls.push(req.url);handler(req,res);});
+  const get=http.get;
+  const intercept=(url,options,cb)=>{
+    assert.equal(options.lookup,api.imageLookup);assert.equal(options.agent,false);
+    assert.deepEqual(Object.keys(options.headers).sort(),['Accept','User-Agent']);
+    const testUrl=new URL(base);testUrl.pathname=url.pathname;testUrl.search=url.search;
+    return get(testUrl,{signal:options.signal,headers:options.headers,agent:false},cb);
+  };
+  t.mock.method(http,'get',intercept);t.mock.method(require('https'),'get',intercept);
+  return calls;
+}
+function canvasStub(t){
+  const saved=[global.document,global.createImageBitmap];
+  global.document={createElement:()=>({
+    getContext:()=>({fillRect(){},fillText(){},drawImage(){}}),
+    toDataURL:()=>'data:image/png;base64,'+png.toString('base64')
+  })};
+  global.createImageBitmap=async blob=>{
+    assert.equal(blob.type,'image/png');assert.deepEqual(Buffer.from(await blob.arrayBuffer()),png);
+    return {width:1,height:1,close(){}};
+  };
+  t.after(()=>{[global.document,global.createImageBitmap]=saved;});
+}
+const processNote=(n,web=false)=>api.prepare(app,n,web,new AbortController().signal,()=>{});
+test('seven external images export and send in order, one request per source per snapshot',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(req,res)=>{
+    if(req.url==='/img/2'){res.writeHead(302,{Location:'/image?format=png&sig=a%2Bb'});return res.end();}
+    setTimeout(()=>res.end(png),req.url==='/img/1'?35:0);
+  });
+  const input=Array.from({length:7},(_,i)=>'![](https://cdn.example/img/'+(i+1)+')').join(' ');
+  const n=api.parseNote(app,note,input);
+  assert.equal(calls.length,0);
+  const archive=await processNote(n,true);
+  assert.deepEqual(archive.pictures.map(p=>p.number),[1,2,3,4,5,6,7]);
+  const dir=await api.exportFiles(archive,'');
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  assert.equal(fs.readdirSync(dir).length,8);
+  assert.equal(fs.readFileSync(path.join(dir,'Fig-07.png')).compare(png),0);
+  const chat=await processNote(n);
+  for(const apiName of ['responses','chat']){
+    const body=JSON.stringify(api.payload({model:'vision',api:apiName},chat,[],'分析'));
+    assert.equal(body.match(/data:image\/png;base64/g).length,7);
+    assert.doesNotMatch(body,/cdn\.example|已跳过/);
+  }
+  assert.equal(calls.length,8);assert.ok(calls.includes('/image?format=png&sig=a%2Bb'));
+});
+test('partial failure blocks submission, preserves successful files, retry fetches only the failed image',async t=>{
+  canvasStub(t);let first=true;
+  const calls=await imageFixture(t,(req,res)=>{
+    if(req.url==='/2'&&first){first=false;res.writeHead(403);return res.end();}
+    res.end(png);
+  });
+  const n=api.parseNote(app,note,'![](https://cdn.example/1) ![](https://cdn.example/2) ![](https://cdn.example/3)');
+  n.images[2].enabled=false;
+  await assert.rejects(processNote(n),/图 2.*403/);
+  assert.ok(n.images[0].cached);assert.match(n.images[1].error,/403/);
+  const result=await processNote(n,true);
+  assert.deepEqual(result.pictures.map(x=>x.number),[1,2]);assert.equal(n.images[1].error,'');
+  assert.deepEqual(calls.sort(),['/1','/2','/2']);
+});
+test('rejects HTML responses, oversized files and unsafe redirects',async t=>{
+  const calls=await imageFixture(t,(req,res)=>{
+    if(req.url==='/html')return res.end('<html>Sign in</html>');
+    if(req.url==='/size')res.writeHead(200,{'Content-Length':'60000000'});
+    else res.writeHead(302,{'Location':'http://127.0.0.1/hidden'});
+    res.end();
+  });
+  const down=key=>api.downloadImage('https://cdn.example/'+key,new AbortController().signal);
+  await assert.rejects(down('html'),/有效图片/);
+  await assert.rejects(down('size'),/40 MiB/);
+  await assert.rejects(down('hop'),/内网/);
+  assert.equal(calls.length,3);
+});
+test('a manually selected image can replace a protected link or file URI without remote access',async t=>{
+  canvasStub(t);
+  const n=api.parseNote(app,note,'![](file:///folder/private.png) ![](https://cdn.example/protected)');
+  for(const item of n.images)item.replacement=new Blob([png],{type:'image/png'});
+  const result=await processNote(n);
+  assert.equal(result.pictures.length,2);assert.doesNotMatch(result.text,/private|protected/);
+});
+
+test('sidebar sends seven actual image parts on first turn and follow-up via both protocols',async t=>{
+  canvasStub(t);
+  const calls=await imageFixture(t,(_req,res)=>res.end(png));
+  const wire=[];
+  const base=await server(t,(req,res)=>{
+    let raw='';
+    req.on('data',chunk=>raw+=chunk);
+    req.on('end',()=>{
+      wire.push({path:req.url,body:JSON.parse(raw)});
+      res.setHeader('Content-Type','application/json');
+      res.end(req.url.endsWith('/responses')?'{"output_text":"已收到"}':'{"choices":[{"message":{"content":"已收到"}}]}');
+    });
+  });
+  const plugin=new api.MarginChat(),view=new stub.MarkdownView();
+  view.file=note;view.getViewData=()=>Array.from({length:7},(_,i)=>
+    '![](https://media.example/img?id='+i+'&signature=SECRET%2B)').join(' ');
+  plugin.app={...app,secretStorage:{getSecret(){return 'unit-test-model-key';}},workspace:{
+    getActiveViewOfType:()=>view,getActiveFile:()=>note,getLeavesOfType:()=>[{view}]}};
+  for(const mode of ['responses','chat']){
+    plugin.settings={provider:'custom',profiles:{custom:{base,model:'vision',api:mode}}};
+    const panel=new api.Panel({app:plugin.app,root:new NodeStub()},plugin);
+    await panel.onOpen();
+    const before=calls.length;
+    for(const question of ['逐图讲解','图 4 的结论是什么？']){
+      panel.input.value=question;
+      await panel.execute(false);
+      assert.equal(calls.length,before+7);
+      assert.equal(panel.log.children.at(-2).lastElementChild.title,'附图 7 张');
+      const req=wire.at(-1);
+      const resp=mode==='responses';
+      assert.equal(req.path,resp?'/v1/responses':'/v1/chat/completions');
+      assert.doesNotMatch(JSON.stringify(req.body),/media\.example|signature=|SECRET/);
+      const turns=resp?req.body.input:req.body.messages.slice(1);
+      assert.equal(turns.length,question==='逐图讲解'?1:3);
+      assert.ok(JSON.stringify(turns.at(-1)).includes(question));
+      const parts=turns[0].content;
+      const pictures=parts.filter(p=>p.type===(resp?'input_image':'image_url'));
+      assert.equal(pictures.length,7);
+      pictures.forEach((p,i)=>{
+        assert.equal(parts[parts.indexOf(p)-1].text,'图 '+(i+1));
+        const value=resp?p.image_url:p.image_url.url;
+        assert.equal(value,'data:image/png;base64,'+png.toString('base64'));
+      });
+    }
+    await panel.onClose();
+  }
+  assert.equal(wire.length,4);
 });

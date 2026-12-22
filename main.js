@@ -37,92 +37,252 @@ function cleanText(raw) {
     .replace(/%%[\s\S]*?%%|<!--[\s\S]*?-->/g,'')
     .replace(/data:image\/[^,\s)]+,[^\s)]+/gi,'[省略内嵌数据]').trim();
 }
+function htmlValue(tag, attr) {
+  const match=tag.match(new RegExp('\\s'+attr+'\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))','i'));
+  return match?(match[1]??match[2]??match[3]):'';
+}
 function parseNote(app, file, raw, selection=false) {
   const text=cleanText(raw);
   const mask=s=>s.replace(/[^\r\n]/g,' ');
   const visible=text.replace(/^[ \t]*(?:>[ \t]*)*([~\x60]{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?:>[ \t]*)*\1[~\x60]*[ \t]*\r?$|(?![\s\S]))/gm,mask)
     .replace(/(\x60+)[^\n]*?\1/g,mask);
   const images=[], parts=[], issues=[], seen=new Map();
-  const pattern=/!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\([ \t]*(?:<([^>\n]+)>|((?:[^()\n\\]|\\.|(?:\((?:[^()\n]|\([^()\n]*\))*\)))+))\)/g;
+  const pattern=/!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\([ \t]*(?:<([^>\n]+)>(?:[ \t]+["'][^"'\n]*["'])?[ \t]*|((?:[^()\n\\]|\\.|(?:\((?:[^()\n]|\([^()\n]*\))*\)))+))\)|<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
   let m,last=0;
   while ((m=pattern.exec(visible))) {
     if (m.index && visible[m.index-1]==='\\') continue;
-    const wiki=m[1]!==undefined;
-    let link=(wiki ? m[1].split('|')[0].replace(/\\$/,'') : m[3]||m[4].trim().replace(/\s+["'][^"']*["']$/,'')).trim();
-    const alt=wiki?'':(m[2]||'').split('|')[0].trim();
-    link=link.split('#')[0].replace(/\\([() ])/g,'$1');
-    if (!wiki) {try { link=decodeURIComponent(link); } catch {}}
-    let issue='', asset, index;
-    if (/^(?:[a-z][\w+.-]*:|\/\/|\\\\)/i.test(link)) issue='外部资源';
-    else if (!/\.(png|jpe?g|webp|bmp|gif)$/i.test(link)) issue='非支持的图片或其他嵌入';
+    const wiki=m[1]!==undefined,html=m[0][0]==='<';
+    let link=(html ? htmlValue(m[0],'data-src')||htmlValue(m[0],'src') :
+      wiki ? m[1].split('|')[0].replace(/\\$/,'') : m[3]||m[4].trim().replace(/\s+["'][^"']*["']$/,'')).trim();
+    const alt=(html?htmlValue(m[0],'alt'):(m[2]||'')).split('|')[0].trim();
+    link=link.replace(/&(?:amp|#38|#x26);/gi,'&').split('#')[0].replace(/\\([() ])/g,'$1');
+    let issue='', item, key;
+    if (/^(?:https?:)?\/\//i.test(link)) {
+      try {
+        // Never decode a signed URL or rebuild its query with URLSearchParams.
+        const url=imageURL(link.startsWith('//')?'https:'+link:link);
+        key=url.href;
+        item={remote:key,path:url.hostname,enabled:true};
+      } catch(e){
+        key=link;
+        item={manual:true,path:e.message+' · 请在预览里选择原图',enabled:true};
+      }
+    } else if(/^file:/i.test(link)){
+      key=link;
+      item={manual:true,path:'库外文件 · 请在预览里选择原图',enabled:true};
+    } else if (/^(?:[a-z][\w+.-]*:|\\\\)/i.test(link)) issue='不支持的地址类型';
     else {
-      asset=app.metadataCache.getFirstLinkpathDest(link,file.path);
-      if (!asset || !/^(png|jpe?g|webp|bmp|gif)$/i.test(asset.extension)) issue='找不到图片';
+      if (!wiki) {try { link=decodeURIComponent(link); } catch {}}
+      if(!/\.(png|jpe?g|webp|bmp|gif|avif)$/i.test(link)) issue='非支持的图片或其他嵌入';
+      else {
+        const asset=app.metadataCache.getFirstLinkpathDest(link,file.path);
+        if (!asset || !/^(png|jpe?g|webp|bmp|gif|avif)$/i.test(asset.extension)) issue='找不到图片';
+        else {key=asset.path;item={file:asset,path:key,mtime:asset.stat.mtime,enabled:true};}
+      }
     }
     parts.push(text.slice(last,m.index));
     if (issue) {
-      issues.push(issue+' · '+link.slice(0,90)); parts.push('〔已跳过'+issue+'〕');
+      issues.push(issue+' · 第 '+(text.slice(0,m.index).split('\n').length)+' 行'); parts.push('〔已跳过'+issue+'〕');
     } else {
-      if (!seen.has(asset.path)) {
-        seen.set(asset.path,images.length);
-        images.push({file:asset, path:asset.path, mtime:asset.stat.mtime, enabled:true});
+      if (!seen.has(key)) {
+        seen.set(key,images.length);
+        images.push(item);
       }
-      index=seen.get(asset.path); parts.push({index,alt});
+      parts.push({index:seen.get(key),alt});
     }
     last=pattern.lastIndex;
   }
   parts.push(text.slice(last));
   return {title:file.basename,source:file.path,selection,images,parts,issues};
 }
+
 function bodyText(note) {
   if (!note) return '';
   return '# '+note.title+(note.selection?'（选区）':'')+'\n\n'+note.parts.map(p=>typeof p==='string'?p:
     '【图 '+(p.index+1)+(note.images[p.index].enabled?'':' · 未附')+(p.alt?' · '+p.alt:'')+'】').join('');
 }
 const MAX_BYTES=24*1024*1024;
-async function imageData(app,item,number,web) {
+const IMAGE_LIMIT=40*1024*1024;
+const net=require('net'), dns=require('dns');
+const excluded=new net.BlockList();
+for (const [ip,bits] of [
+  ['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],
+  ['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],
+  ['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],
+  ['203.0.113.0',24],['224.0.0.0',3]
+]) excluded.addSubnet(ip,bits);
+for(const [ip,bits] of [['2001::',23],['2001:db8::',32],['2002::',16],['3fff::',20]])
+  excluded.addSubnet(ip,bits,'ipv6');
+function publicAddress(addr){
+  const family=net.isIP(addr);
+  if(family===4)return !excluded.check(addr);
+  return family===6 && /^[23][\da-f]{3}:/i.test(addr) && !excluded.check(addr,'ipv6');
+}
+function imageURL(input,base) {
+  let u;
+  try {u=new URL(input,base);} catch {throw Error('图片网址无效');}
+  const host=u.hostname.replace(/^\[|\]$/g,'').replace(/\.$/,'');
+  if(!['http:','https:'].includes(u.protocol)||u.username||u.password)
+    throw Error('仅支持不带登录信息的 HTTP(S) 图片');
+  if(!host || /(?:^|\.)(localhost|local|internal|home\.arpa)$/i.test(host) ||
+     (net.isIP(host) ? !publicAddress(host) : !host.includes('.'))) throw Error('不读取本机或内网地址');
+  if(base?.protocol==='https:' && u.protocol!=='https:')throw Error('图片跳转到不安全的 HTTP 地址');
+  u.hash='';
+  return u;
+}
+// Resolve inside the socket's lookup hook. Only hand approved addresses to the socket.
+function imageLookup(host,opts,cb) {
+  dns.lookup(host,{all:true,verbatim:false},(err,addresses)=>{
+    if(err)return cb(Error('无法解析图片域名'));
+    const valid=addresses.filter(a=>publicAddress(a.address)&&(!opts.family||a.family===opts.family));
+    if(!valid.length)return cb(Error('没有可访问的公网地址'));
+    return opts.all?cb(null,valid):cb(null,valid[0].address,valid[0].family);
+  });
+}
+function openImage(url,signal) {
+  return new Promise((resolve,reject)=>{
+    // Deliberately independent of model requests. No bearer token, session or referrer.
+    const req=require(url.protocol==='https:'?'https':'http').get(url,{
+      signal,agent:false,lookup:imageLookup,
+      headers:{'Accept':'image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.1',
+        'User-Agent':'MarginChat/1.1 (Obsidian desktop)'}
+    },resolve);
+    req.on('error',reject);
+  });
+}
+function rasterType(b) {
+  if(b.length>=8 && b.subarray(0,8).toString('hex')==='89504e470d0a1a0a')return 'png';
+  if(b[0]===255 && b[1]===216 && b[2]===255)return 'jpeg';
+  if(/^GIF8[79]a/.test(b.toString('ascii',0,6)))return 'gif';
+  if(b.toString('ascii',0,2)==='BM')return 'bmp';
+  if(b.toString('ascii',0,4)==='RIFF'&&b.toString('ascii',8,12)==='WEBP')return 'webp';
+  if(/^ftyp(AVIF|AVIS)/i.test(b.toString('ascii',4,12)))return 'avif';
+  throw Error('未收到有效图片，可能是登录页或失效链接');
+}
+async function downloadImage(input,signal) {
+  let url=imageURL(input);
+  const ctrl=new AbortController(),cancel=()=>ctrl.abort();
+  signal.throwIfAborted();
+  signal.addEventListener('abort',cancel,{once:true});
+  const timeout=setTimeout(cancel,25000);
+  try {
+    for(let hop=0;hop<=5;hop++){
+      const res=await openImage(url,ctrl.signal);
+      try {
+        if([301,302,303,307,308].includes(res.statusCode)&&res.headers.location){
+          url=imageURL(res.headers.location,url);continue;
+        }
+        if(res.statusCode!==200)throw Error('HTTP '+res.statusCode+([401,403].includes(res.statusCode)?'，可能需登录或不允许外链':''));
+        if(Number(res.headers['content-length'])>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
+        const chunks=[];let size=0;
+        for await(const chunk of res){
+          size+=chunk.length;
+          if(size>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
+          chunks.push(chunk);
+        }
+        const bytes=Buffer.concat(chunks,size);
+        return new Blob([bytes],{type:'image/'+rasterType(bytes)});
+      } finally {res.destroy();}
+    }
+    throw Error('图片重定向超过 5 次');
+  } catch(e) {
+    signal.throwIfAborted();
+    if(ctrl.signal.aborted)throw Error('图片下载超时');
+    if(e.code)throw Error('图片网络请求失败（'+e.code+'）');
+    throw e;
+  } finally {clearTimeout(timeout);signal.removeEventListener('abort',cancel);}
+}
+async function sourceBlob(app,item,signal){
+  if(item.replacement)return item.replacement;
+  if(item.manual)throw Error('请选择本地原图');
+  if(item.remote)return downloadImage(item.remote,signal);
   const file=item.file;
   if(file.path!==item.path || file.stat.mtime!==item.mtime || app.vault.getAbstractFileByPath(item.path)!==file)
-    throw Error('图 '+number+' 已变化，请重新载入笔记。');
-  if (file.stat.size>40*1024*1024) throw Error('图 '+number+' 大于 40 MiB，请缩小或取消勾选。');
-  const bytes=await app.vault.readBinary(file);
-  const bitmap=await createImageBitmap(new Blob([bytes],{type:'image/'+file.extension.toLowerCase().replace('jpg','jpeg')}));
+    throw Error('图片已变化，请重新载入笔记。');
+  if(file.stat.size>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
+  return new Blob([await app.vault.readBinary(file)],{type:'image/'+file.extension.toLowerCase().replace('jpg','jpeg')});
+}
+function renderImage(bitmap,number,web,lossless) {
+  const scale=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));
+  const w=Math.max(1,Math.round(bitmap.width*scale)), h=Math.max(1,Math.round(bitmap.height*scale));
+  const bar=web?44:0;
+  const c=document.createElement('canvas');
+  c.width=web?Math.max(176,w):w;c.height=h+bar;
   try {
-    const scale=Math.min(1,2048/Math.max(bitmap.width,bitmap.height));
-    const w=Math.max(1,Math.round(bitmap.width*scale)), h=Math.max(1,Math.round(bitmap.height*scale));
-    const bar=web?44:0;
-    const c=document.createElement('canvas');
-    c.width=web?Math.max(176,w):w; c.height=h+bar;
     const ctx=c.getContext('2d');
     ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
-    if (web) {
+    if(web){
       ctx.fillStyle='#202838';ctx.fillRect(0,0,c.width,bar);
       ctx.fillStyle='white';ctx.font='bold 24px sans-serif';ctx.fillText('FIG. '+String(number).padStart(2,'0'),14,31);
     }
     ctx.imageSmoothingQuality='high';ctx.drawImage(bitmap,0,bar,w,h);
-    let url=/^(png|bmp)$/i.test(file.extension)?c.toDataURL('image/png'):'';
-    if (!url || url.length>2400000) url=c.toDataURL('image/jpeg',0.92);
-    if (!url.startsWith('data:image/')) throw Error('图片转换失败');
+    let url=lossless?c.toDataURL('image/png'):'';
+    if(!url || url.length>2400000)url=c.toDataURL('image/jpeg',0.92);
+    if(!url.startsWith('data:image/'))throw Error('图片转换失败');
     return {number,url};
-  } finally { bitmap.close(); }
+  } finally {c.width=c.height=0;}
+}
+async function imageData(app,note,item,number,web,signal) {
+  const cached=item.cached;
+  if(cached&&!web)return cached;
+  const blob=cached?new Blob([Buffer.from(cached.url.split(',')[1],'base64')],{
+    type:cached.url.startsWith('data:image/png')?'image/png':'image/jpeg'
+  }):await sourceBlob(app,item,signal);
+  signal.throwIfAborted();
+  const bitmap=await createImageBitmap(blob);
+  try {
+    signal.throwIfAborted();
+    const lossless=/^image\/(png|bmp)$/i.test(blob.type);
+    if(!cached && !item.file){
+      const picture=renderImage(bitmap,number,false,lossless);
+      const bytes=note.images.reduce((n,x)=>n+(x.cached?.url.length||0),0);
+      if(bytes+picture.url.length>4*MAX_BYTES)throw Error('图片缓存已满，请用选区分批处理');
+      item.cached=picture;
+      item.replacement=null;
+      if(!web)return picture;
+    }
+    return renderImage(bitmap,number,web,lossless);
+  } finally {bitmap.close();}
+}
+// Bounded parallelism, fixed output order. Individual failures stay visible and retryable.
+async function loadPictures(app,note,web,signal,progress,preview=false,onItem=()=>{}) {
+  const jobs=(note?.images||[]).map((item,i)=>({item,i})).filter(j=>j.item.enabled&&(!preview||!j.item.file));
+  const pictures=[],failures=[];
+  let cursor=0,total=0,limit=false;
+  async function worker(){
+    while(cursor<jobs.length && !limit){
+      signal.throwIfAborted();
+      const {item,i}=jobs[cursor++];
+      progress((item.remote&&!item.cached?'下载':'处理')+'图 '+(i+1)+' · '+cursor+'/'+jobs.length);
+      try {
+        const picture=await imageData(app,note,item,i+1,web,signal);
+        total+=picture.url.length;
+        if(total>(web||preview?4:1)*MAX_BYTES)limit=true;
+        pictures[i]=picture;item.error='';
+      } catch(e) {
+        signal.throwIfAborted();
+        item.error=e.message;
+        failures[i]='图 '+(i+1)+'（'+item.path+'）'+e.message;
+      }
+      onItem(i);
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(3,jobs.length)},worker));
+  signal.throwIfAborted();
+  if(limit)throw Error('图片总量过大，请取消部分勾选，分批处理。');
+  return {pictures:pictures.filter(Boolean),failures:failures.filter(Boolean)};
 }
 async function prepare(app,note,web,signal,progress) {
-  const pictures=[],text=bodyText(note);
+  const text=bodyText(note);
   if (!web && text.length>120000) throw Error('笔记超过 12 万字符，请改用选区。');
-  let total=0;
-  for (const [i,item] of (note?.images||[]).entries()) {
-    if (!item.enabled) continue;
-    signal.throwIfAborted();progress('处理图 '+(i+1)+' …');
-    let picture;
-    try { picture=await imageData(app,item,i+1,web); }
-    catch(e){ throw Error('无法处理「'+item.file.name+'」。请重新载入或取消勾选。'+e.message); }
-    total+=picture.url.length;
-    if(total>(web?4:1)*MAX_BYTES) throw Error('图片总量过大，请取消部分勾选，分批处理。');
-    pictures.push(picture);
+  const {pictures,failures}=await loadPictures(app,note,web,signal,progress);
+  if(failures.length){
+    throw Error(failures.length+' 张图未就绪，本次未'+(web?'导出':'发送')+'。'+failures[0]+
+      '。请重试，或在侧栏预览中补图、取消勾选失败项。');
   }
-  signal.throwIfAborted();
   return {text,pictures};
 }
+
 async function exportFiles(bundle,question) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'Margin-Chat-'));
   const save=(name,data)=>fs.writeFile(path.join(dir,name),data,{flag:'wx',mode:0o600});
@@ -307,17 +467,91 @@ class Preferences extends PluginSettingTab {
 }
 
 class Preview extends Modal {
-  constructor(app,note){super(app);this.note=note;}
+  constructor(app,note,refresh,locked){
+    super(app);this.note=note;this.refresh=refresh;this.locked=locked;this.rows=new Map();
+  }
   onOpen(){
     this.titleEl.textContent='待附资料 · '+this.note.title;
     const root=this.contentEl;
-    el(root,'div','mc-plain',bodyText(this.note));
+    this.text=el(root,'div','mc-plain',bodyText(this.note));
+    this.status=hint(root,'');
     for(const [i,img] of this.note.images.entries()){
       if(!img.enabled)continue;
-      el(root,'h4','','图 '+(i+1)+' · '+img.path);
-      const pic=el(root,'img','mc-large');pic.src=this.app.vault.getResourcePath(img.file);
+      const row=el(root,'div','mc-preview-row');
+      this.rows.set(i,row);
+      this.render(i);
     }
     if(this.note.issues.length)el(root,'div','mc-plain',this.note.issues.join('\n'));
+    this.load();
+  }
+  onClose(){this.closed=true;this.controller?.abort();this.refresh();}
+  render(i){
+    if(this.closed)return;
+    const item=this.note.images[i],row=this.rows.get(i);
+    row.replaceChildren();
+    el(row,'h4','','图 '+(i+1)+' · '+(item.substituted?'本地补图':item.path));
+    if(item.enabled){
+      if(item.error)el(row,'div','mc-warning',item.error);
+      if(item.file||item.cached){
+        const pic=el(row,'img','mc-large');pic.alt='图 '+(i+1);
+        pic.src=item.file?this.app.vault.getResourcePath(item.file):item.cached.url;
+      } else if(!item.error)hint(row,item.manual?'请选择本地原图':'正在读取外链图片…');
+    }
+    if(this.locked)return;
+    const bar=el(row,'div','mc-row');
+    if(!item.file&&item.enabled){
+      if(item.error&&item.remote)button(bar,'重试外链',()=>{
+        item.replacement=null;item.substituted=false;return this.load(i);
+      });
+      const input=el(row,'input');input.type='file';input.hidden=true;input.accept='image/png,image/jpeg,image/webp,image/bmp,image/gif,image/avif';
+      input.onchange=async()=>{
+        const file=input.files?.[0];
+        if(!file||this.closed)return;
+        if(file.size>IMAGE_LIMIT){new Notice('原图超过 40 MiB');return;}
+        item.replacement=file;item.substituted=true;item.cached=null;item.error='';
+        await this.load(i);
+      };
+      button(bar,'选择本地图片',()=>input.click());
+    }
+    button(bar,item.enabled?'取消勾选':'重新勾选',()=>{
+      item.enabled=!item.enabled;this.text.textContent=bodyText(this.note);this.render(i);
+      if(item.enabled&&!item.file&&!item.cached)this.load(i);
+    });
+  }
+  async load(only){
+    if(this.closed)return;
+    const signal=(this.controller=new AbortController()).signal;
+    this.contentEl.querySelectorAll('.mc-preview-row').forEach(row=>row.inert=true);
+    try{
+      if(only===undefined){
+        await loadPictures(this.app,this.note,false,signal,t=>this.status.textContent=t,true,i=>this.render(i));
+      } else {
+        const item=this.note.images[only];
+        this.status.textContent='正在处理图 '+(only+1)+' …';
+        try{await imageData(this.app,this.note,item,only+1,false,signal);item.error='';}
+        catch(e){if(!signal.aborted)item.error=e.message;}
+        this.render(only);
+      }
+      const errors=this.note.images.filter(x=>x.enabled&&x.error).length;
+      this.status.textContent=errors?'有 '+errors+' 张图未就绪，请在下方重试、补图或取消勾选。':'';
+    }catch(e){if(!signal.aborted)this.status.textContent=e.message;}
+    finally{
+      if(!this.closed)this.contentEl.querySelectorAll('.mc-preview-row').forEach(row=>row.inert=false);
+    }
+  }
+}
+
+// Show exactly the bytes supplied to the model, even if the source later changes.
+class AttachedImages extends Modal {
+  constructor(app,pictures){super(app);this.pictures=pictures;}
+  onOpen(){
+    this.titleEl.textContent='本轮附图 · '+this.pictures.length+' 张';
+    for(const picture of this.pictures){
+      const label='图 '+picture.number;
+      el(this.contentEl,'h4','',label);
+      const img=el(this.contentEl,'img','mc-large');
+      img.alt=label;img.loading='lazy';img.src=picture.url;
+    }
   }
 }
 class Exported extends Modal {
@@ -394,7 +628,7 @@ class Panel extends ItemView {
       return;
     }
     const title=el(row,'strong','mc-title',n.title); title.title=n.source;
-    button(row,'预览正文与配图',()=>new Preview(this.app,n).open(),'mc-flat mc-square','eye');
+    button(row,'预览正文与配图',()=>new Preview(this.app,n,()=>{if(this.note===n)this.drawContext();},!!this.bundle).open(),'mc-flat mc-square','eye');
     if(!this.bundle){
       button(row,'重新载入当前笔记',()=>{const draft=this.input.value;this.reset(this.plugin.capture(true));this.input.value=draft;},'mc-flat mc-square','refresh-cw');
       button(row,'移除笔记',()=>{const draft=this.input.value;this.reset(null);this.input.value=draft;},'mc-flat mc-square','x');
@@ -413,11 +647,22 @@ class Panel extends ItemView {
         const tile=el(strip,'button','mc-thumb'); tile.type='button';
         tile.disabled=!!this.bundle;tile.title='图 '+(i+1)+' · '+item.path;
         tile.setAttribute('aria-label',tile.title);tile.setAttribute('aria-pressed',String(item.enabled));
-        const img=el(tile,'img');img.loading='lazy';img.src=this.app.vault.getResourcePath(item.file);
+        if(item.file||item.cached){
+          const img=el(tile,'img');img.loading='lazy';img.src=item.file?this.app.vault.getResourcePath(item.file):item.cached.url;
+        } else {
+          setIcon(el(tile,'div',item.error?'mc-warning':'mc-sub'),item.error?'image-off':item.manual?'file-image':'cloud-download');
+        }
         el(tile,'span','',String(i+1));
         tile.onclick=()=>{const offset=strip.scrollLeft;item.enabled=!item.enabled;this.drawContext();this.context.querySelector('.mc-strip').scrollLeft=offset;};
       }
     }
+    const remote=n.images.filter(x=>x.enabled&&x.remote&&!x.substituted);
+    if(remote.length){
+      const count=remote.filter(x=>x.cached).length;
+      hint(box,'外链图 '+count+'/'+remote.length+' 已就绪'+(count<remote.length?' · 预览、导出或发送时下载':''));
+    }
+    const failed=n.images.filter(x=>x.enabled&&(x.error||(x.manual&&!x.cached)));
+    if(failed.length)el(box,'div','mc-warning',failed.length+' 张图待处理 · 点眼睛重试或补图');
     if(n.issues.length){
       const warn=el(box,'div','mc-warning','跳过 '+n.issues.length+' 处嵌入 · 点眼睛查看');
       warn.title=n.issues.join('\n');
@@ -470,6 +715,8 @@ class Panel extends ItemView {
       }
       this.start.hidden=true;
       mine=this.bubble('我',question);this.input.value='';
+      if(bundle.pictures.length)button(mine.card,'附图 '+bundle.pictures.length+' 张',
+        ()=>new AttachedImages(this.app,bundle.pictures).open(),'mc-flat','images');
       reply=this.bubble(cfg.model,'…');progress('等待模型响应…');
       const result=await request(cfg,key,payload(cfg,bundle,this.history,question),ctrl.signal,value=>{
         const follow=this.log.scrollHeight-this.log.scrollTop-this.log.clientHeight<75;
@@ -481,7 +728,6 @@ class Panel extends ItemView {
       this.history.push({role:'user',content:question},{role:'assistant',content:result});
       this.session=cfg.base;
       if(this.note)this.bundle=bundle;
-      this.drawContext();
     }catch(e){
       problem=ctrl.signal.aborted?'已停止，本次未加入历史。':e.message;
       if(mine){
@@ -492,7 +738,7 @@ class Panel extends ItemView {
       }
       if(!ctrl.signal.aborted)new Notice(problem,7500);
     }finally{
-      this.run=null;this.update();
+      this.run=null;if(this.note)this.drawContext();this.update();
       if(problem)this.status.textContent=problem;
       if(!web)this.input.focus();
     }
@@ -514,8 +760,12 @@ class MarginChat extends Plugin {
     this.addCommand({id:'export',name:'直接导出当前笔记与配图给 ChatGPT',callback:async()=>{
       try{
         const note=this.capture(true);
-        if(!confirm('将「'+note.title+'」正文和 '+note.images.length+' 张图导出到本地临时文件夹？跳过 '+note.issues.length+' 处嵌入。'))return;
-        const bundle=await prepare(this.app,note,true,new AbortController().signal,()=>{});
+        if(!confirm('将「'+note.title+'」正文和 '+note.images.length+' 张图导出到本地临时文件夹？其中 '+note.images.filter(i=>i.remote).length+' 张外链图将联网下载。跳过 '+note.issues.length+' 处嵌入。'))return;
+        const status=new Notice('准备图文…',0);
+        let bundle;
+        try{bundle=await prepare(this.app,note,true,new AbortController().signal,t=>status.setMessage(t));}
+        catch(e){await this.show(note);throw e;}
+        finally{status.hide();}
         new Exported(this.app,await exportFiles(bundle,''),bundle.pictures.length).open();
       }catch(e){new Notice(e.message,6500);}
     }});
