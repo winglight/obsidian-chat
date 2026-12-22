@@ -42,6 +42,7 @@
 .mc-panel .mc-compose textarea {box-shadow:none;background:transparent;border:0;width:100%;resize:vertical;min-height:52px;max-height:25vh;padding:4px;line-height:1.5;font-size:var(--font-ui-medium);color:var(--text-normal)}
 .mc-compose .mc-row,.mc-config .mc-row {justify-content:space-between;margin-top:6px}
 .mc-field {display:flex;flex-direction:column;gap:5px;font-size:var(--font-ui-small)}
+.mc-config .mc-row {flex-wrap:wrap}
 .mc-config {display:flex;flex-direction:column;gap:12px}
 .mc-config input,.mc-config select,.mc-path {width:100%;min-width:0}
 .mc-path {margin-bottom:12px}

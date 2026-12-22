@@ -3,11 +3,14 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),http=require('node:http'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
-const stub={Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
+// Inject a window only in the loopback tests. Production never selects Node fetch.
+const testWindow={fetch:globalThis.fetch};
+let imageTransport;
+const stub={requestUrl:params=>imageTransport(params),Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
   PluginSettingTab:class{},Modal:class{},MarkdownView:class{},setIcon(){},Notice:class{}};
-const api=new Function('require','module',source+
-  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary,imageReport};')
-  (id=>id==='obsidian'?stub:require(id),{});
+const api=new Function('require','module','window',source+
+  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary,imageReport};')
+  (id=>id==='obsidian'?stub:require(id),{},testWindow);
 const note={basename:'样本',path:'notes/test.md',extension:'md'};
 const a={path:'img/截图 1.png',extension:'png',stat:{mtime:1}};
 const b={path:'img/img(2).jpg',extension:'jpg',stat:{mtime:2}};
@@ -92,6 +95,7 @@ class NodeStub{
   appendChild(v){this.children.push(v);}
   replaceChildren(){this.children=[];}
   setAttribute(name,value){this[name]=value;}
+  addEventListener(type,fn){this['listener'+type]=fn;}
   get firstElementChild(){return this.children.at(0);}
   get lastElementChild(){return this.children.at(-1);}
   focus(){}
@@ -142,7 +146,7 @@ test('an HTTP redirect does not forward the authorization header',async t=>{
   let hits=0;
   const target=await server(t,(_req,res)=>{hits++;res.end();});
   const base=await server(t,(_req,res)=>{res.writeHead(307,{Location:target});res.end();});
-  await assert.rejects(api.request({base,api:'chat'},'unit-test',{},new AbortController().signal,()=>{}),/307/);
+  await assert.rejects(api.request({base,api:'chat'},'unit-test',{},new AbortController().signal,()=>{}),/跳转/);
   assert.equal(hits,0);
 });
 
@@ -155,29 +159,33 @@ test('mixed remote embeds preserve signed queries, alt text and stable numbering
   assert.equal(n.images[2].remote,'https://cdn.example/path?a=1&b=2');
   assert.equal(api.bodyText(n),'# 样本\n\n【图 1 · 图解】 【图 2】 【图 3 · 页面图】 【图 3】 【图 1 · 图解】');
 });
-test('remote image rules apply to IP literals, DNS answers and redirect targets',async t=>{
+test('remote image rules apply to IP literals, hostnames and exposed redirect targets',async t=>{
   for(const s of ['http://127.1/','http://[::1]/','http://[::ffff:7f00:1]/','file:///tmp/a.png','http://192.168.1.2','http://169.254.169.254','https://user:pass@site.example/img','https://localhost./']){
     assert.throws(()=>api.imageURL(s));
   }
   assert.throws(()=>api.imageURL('http://cdn.example/img',new URL('https://cdn.example/image')));
-  const dns=require('node:dns');
-  t.mock.method(dns,'lookup',(_host,_options,cb)=>cb(null,[{address:'10.0.0.2',family:4},{address:'1.1.1.1',family:4}]));
-  const list=await new Promise((ok,fail)=>api.imageLookup('cdn.example',{all:true},(e,a)=>e?fail(e):ok(a)));
-  assert.deepEqual(list,[{address:'1.1.1.1',family:4}]);
+  assert.throws(()=>api.imageURL('https://router.internal/image'));
+  assert.throws(()=>api.imageURL('https://printer.local/image'));
 });
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
 // Only the test transport remaps the fake CDN to a local HTTP fixture.
 async function imageFixture(t,handler){
   const calls=[];
   const base=await server(t,(req,res)=>{calls.push(req.url);handler(req,res);});
-  const get=http.get;
-  const intercept=(url,options,cb)=>{
-    assert.equal(options.lookup,api.imageLookup);assert.equal(options.agent,false);
-    assert.deepEqual(Object.keys(options.headers).sort(),['Accept','User-Agent']);
+  imageTransport=async param=>{
+    assert.deepEqual(Object.keys(param).sort(),['method','throw','url']);
+    assert.equal(param.method,'GET');assert.equal(param.throw,false);
+    const url=new URL(param.url);
     const testUrl=new URL(base);testUrl.pathname=url.pathname;testUrl.search=url.search;
-    return get(testUrl,{signal:options.signal,headers:options.headers,agent:false},cb);
+    const res=await fetch(testUrl,{redirect:'manual'});
+    const headers=Object.fromEntries(res.headers);
+    if(Number(headers['content-length'])>40*1024*1024){
+      await res.body.cancel();
+      return {headers,status:res.status};
+    }
+    return {headers,status:res.status,arrayBuffer:await res.arrayBuffer()};
   };
-  t.mock.method(http,'get',intercept);t.mock.method(require('https'),'get',intercept);
+  t.after(()=>{imageTransport=undefined;});
   return calls;
 }
 function canvasStub(t){
@@ -324,7 +332,7 @@ test('readable current note wins over memory; displayed and Cache Storage hits m
   const exported=await getPictures(host,n,true);
   const chat=await getPictures(host,n);
   assert.equal(exported.pictures.length,7);assert.equal(chat.pictures.length,7);
-  assert.equal(api.imageSummary(n),'复用 7 · 下载 0');
+  assert.equal(api.imageSummary(n),'复用 7 · 原生请求 0');
   assert.equal(calls.length,0);
 });
 test('tainted canvas tries application cache, then downloads only the missing image',async t=>{
@@ -344,8 +352,8 @@ test('tainted canvas tries application cache, then downloads only the missing im
   const n=makeNote(host,urls);
   await getPictures(host,n);
   assert.deepEqual(calls,['/missing']);
-  assert.equal(n.images[0].origin,'应用缓存');assert.equal(n.images[1].origin,'联网下载');
-  assert.equal(api.imageSummary(n),'复用 1 · 下载 1');
+  assert.equal(n.images[0].origin,'应用缓存');assert.equal(n.images[1].origin,'Obsidian 请求');
+  assert.equal(api.imageSummary(n),'复用 1 · 原生请求 1');
 });
 test('only-cache misses do not make requests; cancelled or hidden images are not loaded',async t=>{
   canvasStub(t);
@@ -416,9 +424,9 @@ test('waits for an already loading visible image without initiating another load
 });
 
 function nativeApi(requestUrl){
-  return new Function('require','module',source+
+  return new Function('require','module','window',source+
     '\nreturn {Panel,MarginChat,prepare,loadPictures,imageSummary,withDeadline};')
-    (id=>id==='obsidian'?{...stub,requestUrl}:require(id),{});
+    (id=>id==='obsidian'?{...stub,requestUrl}:require(id),{},testWindow);
 }
 const mediaUrls=Array.from({length:8},(_,i)=>'https://pbs.twimg.com/media/chart'+i+'?format=png&name=large');
 function clippedHost(t,urls,fetch){
@@ -434,34 +442,33 @@ function clippedHost(t,urls,fetch){
   win.fetch=fetch;
   return {host,win};
 }
-test('eight displayed but canvas-blocked X images use Chromium HTTP cache; progress follows completions',async t=>{
-  const calls=await imageFixture(t,(_,res)=>res.end(png));
+test('all image hosts default to native requests after cache miss, progress follows completions',async t=>{
+  const urls=mediaUrls.map((url,i)=>i%2?url:url.replace('pbs.twimg.com','other.example'));
+  let browsers=0;
   const seen=[],events=[],complete=[];
-  const {host,win}=clippedHost(t,mediaUrls,async (key,options)=>{
-    assert.equal(options.cache,'force-cache');assert.equal(options.credentials,'omit');
-    assert.equal(options.referrerPolicy,'no-referrer');assert.equal(options.redirect,'error');
-    assert.equal(options.mode,'cors');
-    seen.push(key);
-    if(key===mediaUrls[0])await new Promise(ok=>setTimeout(ok,20));
-    return new Response(png);
+  const {host}=clippedHost(t,urls,async()=>{browsers++;throw Error();});
+  const x=nativeApi(async param=>{
+    assert.deepEqual(param,{method:'GET',url:param.url,throw:false});
+    seen.push(param.url);
+    if(param.url===urls[0])await new Promise(ok=>setTimeout(ok,20));
+    return {status:200,arrayBuffer:png};
   });
-  win.performance={now:()=>100,getEntriesByName:()=>[{initiatorType:'fetch',startTime:101,deliveryType:'cache'}]};
-  const n=makeNote(host,mediaUrls);
-  const b=await api.prepare(host,n,false,new AbortController().signal,s=>events.push(s),
+  const n=makeNote(host,urls);
+  const b=await x.prepare(host,n,false,new AbortController().signal,s=>events.push(s),
     i=>complete.push({i,ready:n.images.filter(x=>x.cached).length}));
   assert.equal(b.pictures.length,8);
   assert.deepEqual(b.pictures.map(x=>x.number),[1,2,3,4,5,6,7,8]);
-  assert.ok(n.images.every(i=>i.trace.includes('跨域限制，无法读取画面')&&i.origin==='HTTP 缓存'));
-  assert.deepEqual(seen.sort(),mediaUrls.slice().sort());
-  assert.equal(api.imageSummary(n),'复用 8 · 下载 0');
+  assert.ok(n.images.every(i=>i.trace.includes('跨域限制，无法读取画面')&&i.origin==='Obsidian 请求'));
+  assert.deepEqual(seen.sort(),urls.slice().sort());
+  assert.equal(api.imageSummary(n),'复用 0 · 原生请求 8');
   assert.ok(events[0].startsWith('就绪 0/8'));assert.equal(events.at(-1),'就绪 8/8');
   assert.equal(complete.length,8);assert.ok(complete.every((x,i)=>x.ready>=i+1));
   assert.ok(Array.from({length:8},(_,i)=>events.some(s=>s.startsWith('就绪 '+(i+1)+'/8'))).every(Boolean));
   assert.notEqual(complete[0].i,0);
   assert.equal((await getPictures(host,n,true)).pictures.length,8);
-  assert.equal(seen.length,8);assert.equal(calls.length,0);
+  assert.equal(seen.length,8);assert.equal(browsers,0);
 });
-test('browser CORS failure uses Obsidian requestUrl for all eight images; no Node direct, chat and follow-up include all eight',async t=>{
+test('unreadable canvas uses Obsidian requestUrl for all eight images; no Node direct, chat and follow-up include all eight',async t=>{
   const direct=await imageFixture(t,(_,res)=>res.end(png));
   const {host}=clippedHost(t,mediaUrls,async()=>{throw new TypeError('Failed to fetch');});
   const native=[],sent=[];
@@ -506,7 +513,7 @@ test('cache-only blocks both Chromium and native network access, incl. on a tain
   await assert.rejects(x.prepare(host,n,false,new AbortController().signal,()=>{}),/8 张.*仅用缓存/);
   assert.equal(tries,0);
 });
-test('failure on both transports is visible and does not trigger Node on pbs.twimg.com',async t=>{
+test('failure of requestUrl is visible and does not trigger Node on pbs.twimg.com',async t=>{
   const direct=await imageFixture(t,(_,res)=>res.end(png));
   const {host}=clippedHost(t,mediaUrls,async()=>{throw Error('Failed to fetch');});
   const x=nativeApi(async()=>{throw Error('net::ERR_PROXY_CONNECTION_FAILED');});
@@ -515,19 +522,17 @@ test('failure on both transports is visible and does not trigger Node on pbs.twi
   assert.equal(direct.length,0);assert.equal(events.at(-1),'就绪 0/8 · 失败 8');
   assert.ok(n.images.every(i=>!i.cached&&i.elapsed>=0));
 });
-test('unknown browser source is not counted as a cache hit; late native response ignored after stop',async t=>{
+test('native request is not counted as a cache hit; late response ignored after stop',async t=>{
   const direct=await imageFixture(t,(_,res)=>res.end(png));
-  const {host}=clippedHost(t,mediaUrls,async key=>{
-    if(key===mediaUrls[0])return new Response(png);
-    throw Error('Failed to fetch');
-  });
+  const {host}=clippedHost(t,mediaUrls,async()=>{throw Error();});
   let started,finish;
   const waiting=new Promise(ok=>started=ok);
-  const x=nativeApi(()=>new Promise(done=>{finish=done;started();}));
+  const x=nativeApi(({url})=>url===mediaUrls[0]?{status:200,arrayBuffer:png}:
+    new Promise(done=>{finish=done;started();}));
   const ctrl=new AbortController(),n=makeNote(host,mediaUrls.slice(0,1));
   await x.prepare(host,n,false,ctrl.signal,()=>{});
-  assert.equal(n.images[0].origin,'浏览器读取');
-  assert.match(x.imageSummary(n),/复用 0.*来源未确认 1/);
+  assert.equal(n.images[0].origin,'Obsidian 请求');
+  assert.match(x.imageSummary(n),/复用 0.*原生请求 1/);
   const later=makeNote(host,[mediaUrls[1]]);
   const result=x.prepare(host,later,false,ctrl.signal,()=>{});
   await waiting;ctrl.abort();
@@ -556,4 +561,135 @@ test('asynchronous canvas encoding avoids synchronous conversion',async t=>{
   n.cacheOnly=true;
   const result=await getPictures(host,n,true);
   assert.equal(result.pictures[0].url,'data:image/png;base64,'+png.toString('base64'));
+});
+
+function modelFixture(remote,win){
+  return new Function('require','module','window',source+
+    '\nreturn {request,proxyReport,MarginChat,Panel,Config};')(id=>{
+      if(id==='obsidian')return stub;
+      if(id==='electron')return {};
+      if(id==='@electron/remote'&&remote)return remote;
+      if(['http','https','node:http','node:https','dns'].includes(id))assert.fail('unexpected direct client');
+      return require(id);
+    },{},win);
+}
+test('desktop session routes model list and both protocols through a loopback fixture; sidebar updates before EOF',async t=>{
+  const calls=[],checks=[];
+  let release;
+  const proxy=await server(t,(req,res)=>{
+    let body='';
+    req.setEncoding('utf8');
+    req.on('data',chunk=>body+=chunk);
+    req.on('end',()=>{
+      calls.push({target:req.url,method:req.method,auth:req.headers.authorization,body});
+      if(req.method==='GET')return res.end('{"data":[{"id":"vision"}]}');
+      const responses=req.url.endsWith('/responses');
+      const delta=text=>'data: '+JSON.stringify(responses?{type:'response.output_text.delta',delta:text}:
+        {choices:[{delta:{content:text}}]})+'\n\n';
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.write(delta('第一段'));
+      release=()=>res.end(delta('第二段')+(responses?'data: {"type":"response.completed"}\n\n':'data: [DONE]\n\n'));
+    });
+  });
+  const session={resolveProxy:async url=>{
+    checks.push(url);
+    return url.endsWith('/models')?'PROXY hidden.example:8888; DIRECT':'SOCKS5 hidden.example:1080';
+  }};
+  // Adapt Electron's event API to a controlled HTTP endpoint. No public network.
+  const net={request(opts){
+    assert.equal(opts.session,session);assert.equal(opts.redirect,'error');assert.equal(opts.useSessionCookies,false);
+    const req=http.request(proxy,{method:opts.method,path:opts.url});
+    return req;
+  }};
+  const x=modelFixture({net,getCurrentWebContents:()=>({session})});
+  const base='https://provider.example/v1',cfg={base,model:'vision',api:'chat'};
+  const report=await x.proxyReport(cfg);
+  assert.match(report,/PROXY → DIRECT.*SOCKS5/);assert.doesNotMatch(report,/hidden|8888/);
+  assert.deepEqual(checks,[base+'/models',base+'/chat/completions']);assert.equal(calls.length,0);
+  assert.deepEqual(await x.request(cfg,'fixture-key',null,new AbortController().signal),['vision']);
+  for(const api of ['chat','responses']){
+    const plugin=new x.MarginChat();
+    plugin.app={secretStorage:{getSecret:()=> 'fixture-key'}};
+    plugin.capture=()=>null;
+    plugin.settings={provider:'custom',profiles:{custom:{...cfg,api}}};
+    const panel=new x.Panel({app:plugin.app,root:new NodeStub()},plugin);
+    await panel.onOpen();
+    panel.input.value='问题';release=null;
+    const submitted=panel.execute(false);
+    try{
+      for(let i=0;i<200&&panel.status.textContent!=='回答中…';i++)await new Promise(ok=>setTimeout(ok,5));
+      assert.equal(panel.log.lastElementChild.lastElementChild.textContent,'第一段');
+      assert.equal(panel.history.length,0);
+      assert.ok(JSON.parse(calls.at(-1).body).stream);
+    }finally{
+      if(release)release();else panel.run?.abort();
+      await submitted;
+    }
+    assert.equal(panel.history.at(-1).content,'第一段第二段');
+    await panel.onClose();
+  }
+  assert.deepEqual(calls.map(c=>c.target),[base+'/models',base+'/chat/completions',base+'/responses']);
+  assert.deepEqual(calls.map(c=>c.method),['GET','POST','POST']);
+  assert.ok(calls.every(c=>c.auth==='Bearer fixture-key'));
+});
+test('Electron chunks can split UTF-8; abort and proxy errors never replay a POST',async()=>{
+  const {EventEmitter}=require('node:events');
+  let requests=0,aborts=0,fallback=0;
+  const net={request(){
+    requests++;
+    const req=new EventEmitter();
+    req.setHeader=()=>{};req.write=()=>{};req.abort=()=>aborts++;
+    req.end=()=>queueMicrotask(()=>{
+      if(requests===2)return req.emit('error',Error('ERR_PROXY_CONNECTION_FAILED'));
+      const res=Object.assign(new EventEmitter(),{statusCode:200,headers:{'content-type':['text/event-stream']}});
+      req.emit('response',res);
+      const packet=Buffer.from('data: {"choices":[{"delta":{"content":"图片🌄"}}]}\n\n');
+      for(const byte of packet)res.emit('data',Uint8Array.of(byte));
+      res.emit('data',packet);res.emit('end');
+    });
+    return req;
+  }};
+  const x=modelFixture({net},{fetch:()=>{fallback++;throw Error();}});
+  const ctrl=new AbortController(),updates=[];
+  const ask=(signal,fn)=>x.request({base:'https://provider.example/v1',api:'chat'},'fake',{},signal,fn);
+  await assert.rejects(ask(ctrl.signal,text=>{updates.push(text);ctrl.abort();}),{name:'AbortError'});
+  assert.deepEqual(updates,['图片🌄']);assert.equal(aborts,1);
+  await assert.rejects(ask(new AbortController().signal,()=>{}),/ERR_PROXY_CONNECTION_FAILED/);
+  assert.equal(requests,2);assert.equal(fallback,0);
+});
+test('without remote access the window stream is used directly, and no Node fetch is selected',async()=>{
+  const cfg={base:'https://provider.example/v1',api:'responses'};
+  let finish;
+  const win={fetch:async(url,options)=>{
+    assert.equal(options.redirect,'error');assert.equal(options.credentials,'omit');
+    assert.equal(url,cfg.base+'/responses');
+    return new Response(new ReadableStream({start(c){
+      c.enqueue(Buffer.from('data: {"type":"response.output_text.delta","delta":"已收到"}\n\n'));
+      finish=()=>{c.enqueue(Buffer.from('data: {"type":"response.completed"}\n\n'));c.close();};
+    }}),{headers:{'Content-Type':'text/event-stream'}});
+  }};
+  const x=modelFixture(null,win);
+  assert.match(await x.proxyReport(cfg),/无法查询/);
+  const updates=[];
+  const result=await x.request(cfg,'fake',{},new AbortController().signal,text=>{updates.push(text);finish();});
+  assert.deepEqual(updates,['已收到']);assert.equal(result,'已收到');
+  await assert.rejects(modelFixture(null).request(cfg,'fake',{},new AbortController().signal,()=>{}),/系统网络接口/);
+});
+test('proxy button checks both current URLs, without credentials, model requests or exposing proxy details',async()=>{
+  const checked=[];
+  const session={resolveProxy:async url=>{
+    checked.push(url);
+    return url.endsWith('/models')?'DIRECT':'HTTPS gateway.invalid:8080';
+  }};
+  const x=modelFixture({getCurrentWebContents:()=>({session}),net:{request(){assert.fail('network call');}}});
+  const base='https://provider.example/v1';
+  const dialog=new x.Config({getKey:()=> 'private-key',settings:{provider:'custom',profiles:{custom:{base,api:'responses'}}}});
+  dialog.titleEl=new NodeStub();dialog.contentEl=new NodeStub();
+  dialog.onOpen();
+  const buttons=dialog.contentEl.children.flatMap(node=>node.children);
+  await buttons.find(node=>node.title==='检查代理').onclick();
+  assert.deepEqual(checked,[base+'/models',base+'/responses']);
+  const text=dialog.contentEl.children.map(n=>n.textContent).join(' ');
+  assert.match(text,/模型列表 DIRECT.*对话 HTTPS/);assert.doesNotMatch(text,/private-key|gateway\.invalid|8080/);
+  dialog.onClose();
 });

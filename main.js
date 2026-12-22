@@ -103,7 +103,7 @@ function bodyText(note) {
 }
 const MAX_BYTES=24*1024*1024;
 const IMAGE_LIMIT=40*1024*1024;
-const net=require('net'), dns=require('dns');
+const net=require('net'); // IP address classification only
 const excluded=new net.BlockList();
 for (const [ip,bits] of [
   ['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],
@@ -130,26 +130,6 @@ function imageURL(input,base) {
   u.hash='';
   return u;
 }
-// Resolve inside the socket's lookup hook. Only hand approved addresses to the socket.
-function imageLookup(host,opts,cb) {
-  dns.lookup(host,{all:true,verbatim:false},(err,addresses)=>{
-    if(err)return cb(Error('无法解析图片域名'));
-    const valid=addresses.filter(a=>publicAddress(a.address)&&(!opts.family||a.family===opts.family));
-    if(!valid.length)return cb(Error('没有可访问的公网地址'));
-    return opts.all?cb(null,valid):cb(null,valid[0].address,valid[0].family);
-  });
-}
-function openImage(url,signal) {
-  return new Promise((resolve,reject)=>{
-    // Deliberately independent of model requests. No bearer token, session or referrer.
-    const req=require(url.protocol==='https:'?'https':'http').get(url,{
-      signal,agent:false,lookup:imageLookup,
-      headers:{'Accept':'image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.1',
-        'User-Agent':'MarginChat/1.3 (Obsidian desktop)'}
-    },resolve);
-    req.on('error',reject);
-  });
-}
 function rasterType(b) {
   if(b.length>=8 && b.subarray(0,8).toString('hex')==='89504e470d0a1a0a')return 'png';
   if(b[0]===255 && b[1]===216 && b[2]===255)return 'jpeg';
@@ -161,36 +141,23 @@ function rasterType(b) {
 }
 async function downloadImage(input,signal) {
   let url=imageURL(input);
-  const ctrl=new AbortController(),cancel=()=>ctrl.abort();
-  signal.throwIfAborted();
-  signal.addEventListener('abort',cancel,{once:true});
-  const timeout=setTimeout(cancel,25000);
-  try {
+  return withDeadline(signal,15000,async active=>{
     for(let hop=0;hop<=5;hop++){
-      const res=await openImage(url,ctrl.signal);
-      try {
-        if([301,302,303,307,308].includes(res.statusCode)&&res.headers.location){
-          url=imageURL(res.headers.location,url);continue;
-        }
-        if(res.statusCode!==200)throw Error('HTTP '+res.statusCode+([401,403].includes(res.statusCode)?'，可能需登录或不允许外链':''));
-        if(Number(res.headers['content-length'])>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
-        const chunks=[];let size=0;
-        for await(const chunk of res){
-          size+=chunk.length;
-          if(size>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
-          chunks.push(chunk);
-        }
-        const bytes=Buffer.concat(chunks,size);
-        return new Blob([bytes],{type:'image/'+rasterType(bytes)});
-      } finally {res.destroy();}
+      active.throwIfAborted();
+      // No model credentials. Obsidian buffers the result and may follow redirects internally.
+      const res=await requestUrl({url:url.href,method:'GET',throw:false});
+      active.throwIfAborted();
+      const location=res.headers?.location||res.headers?.Location;
+      if([301,302,303,307,308].includes(res.status)&&location){
+        url=imageURL(location,url);continue;
+      }
+      if(res.status!==200)throw Error('HTTP '+res.status);
+      if(Number(res.headers?.['content-length']||res.headers?.['Content-Length'])>IMAGE_LIMIT)
+        throw Error('原图超过 40 MiB');
+      return checkedBlob(Buffer.from(res.arrayBuffer));
     }
     throw Error('图片重定向超过 5 次');
-  } catch(e) {
-    signal.throwIfAborted();
-    if(ctrl.signal.aborted)throw Error('图片下载超时');
-    if(e.code)throw Error('图片网络请求失败（'+e.code+'）');
-    throw e;
-  } finally {clearTimeout(timeout);signal.removeEventListener('abort',cancel);}
+  });
 }
 // Host cache lookups never initiate a new resource load. Keep the browser's
 // same-origin restrictions; do not touch Chromium's private disk-cache files.
@@ -278,8 +245,7 @@ function waitForVisibleImage(img,signal){
     if(img.complete||signal.aborted)done();
   });
 }
-// The browser's HTTP cache is not Cache Storage. Only use force-cache when
-// networking is allowed. A miss can use Chromium's normal network/proxy path.
+// Cache Storage returns a Response. Reading it never initiates a fetch.
 async function responseImage(res,signal){
   if(res.status!==200||res.type==='opaque'||!res.body)throw Error('HTTP '+res.status);
   if(Number(res.headers.get('content-length'))>IMAGE_LIMIT)throw Error('原图超过 40 MiB');
@@ -318,7 +284,7 @@ async function withDeadline(signal,ms,fn){
   }finally{clearTimeout(timer);signal.removeEventListener('abort',cancel);}
 }
 function transportError(e){
-  return String(e?.message||'').match(/HTTP \d{3}|超时|原图超过 40 MiB|未收到有效图片|ERR_[A-Z_]+/)?.[0]||'不可读取';
+  return String(e?.message||'').match(/HTTP \d{3}|超时|原图超过 40 MiB|未收到有效图片|图片重定向超过 5 次|不读取本机或内网地址|图片跳转到不安全的 HTTP 地址|ERR_[A-Z_]+/)?.[0]||'不可读取';
 }
 async function browserImage(host,key,signal,trace){
   const nodes=host.rendered.get(key)||[];
@@ -354,80 +320,25 @@ async function browserImage(host,key,signal,trace){
     } catch(e) {signal.throwIfAborted();trace.push('应用缓存'+transportError(e));}
   }
 }
-function fetchOrigin(win,key,start){
-  // Cross-origin sites can hide resource timing. Never label an unknown as a hit.
-  try{
-    const timing=win.performance.getEntriesByName(key,'resource')
-      .filter(e=>e.initiatorType==='fetch'&&e.startTime>=start).at(-1);
-    if(timing?.deliveryType==='cache')return 'HTTP 缓存';
-    if(timing?.transferSize>0)return '浏览器联网';
-  }catch{}
-  return '浏览器读取';
-}
-async function readRemote(host,key,signal,stage){
-  const url=imageURL(key);
-  const pbs=url.origin==='https://pbs.twimg.com';
-  const visible=host.rendered.get(key)?.find(img=>img.complete&&img.naturalWidth);
-  const win=visible?.ownerDocument?.defaultView||[...host.windows].find(w=>typeof w.fetch==='function');
-  const failures=[];
-  // Limit renderer fetch to the known image service or a public HTTPS image
-  // already present in this note. Never send cookies or follow a redirect here.
-  if(win?.fetch && (pbs || (visible&&url.protocol==='https:'&&!url.port))){
-    try{
-      stage('浏览器读取');
-      const start=win.performance?.now?.()??0;
-      const blob=await withDeadline(signal,6000,async s=>{
-        if(!pbs)await new Promise((ok,fail)=>imageLookup(url.hostname,{all:true},err=>err?fail(err):ok()));
-        s.throwIfAborted();
-        const res=await win.fetch(key,{cache:'force-cache',mode:'cors',credentials:'omit',
-          redirect:'error',referrerPolicy:'no-referrer',signal:s});
-        return responseImage(res,s);
-      });
-      const origin=fetchOrigin(win,key,start);
-      return {blob,origin};
-    }catch(e){
-      signal.throwIfAborted();
-      if(/原图超过|^HTTP (?:401|403|404|410|429)/.test(e.message))throw e;
-      failures.push('浏览器'+transportError(e));
-    }
-  }
-  // requestUrl is buffered and follows redirects internally. Use this path only
-  // for the exact public image CDN, not arbitrary URLs from a pasted note.
-  if(pbs && typeof requestUrl==='function'){
-    stage('Obsidian 请求');
-    try{
-      const res=await withDeadline(signal,10000,()=>requestUrl({url:key,method:'GET',throw:false}));
-      signal.throwIfAborted();
-      if(res.status!==200)throw Error('HTTP '+res.status);
-      return {blob:checkedBlob(Buffer.from(res.arrayBuffer)),origin:'Obsidian 请求'};
-    }catch(e){
-      signal.throwIfAborted();
-      failures.push('Obsidian '+transportError(e));
-      throw Error(failures.join('，')+'。请检查图床访问或在预览里补图');
-    }
-  }
-  if(pbs)throw Error(failures.join('，')||'Obsidian 图片请求接口不可用');
-  stage('直连下载');
-  try{return {blob:await downloadImage(key,signal),origin:'联网下载'};}
-  catch(e){signal.throwIfAborted();throw Error([...failures,'直连'+e.message].join('，'));}
-}
-// Concurrent callers share the entire transport chain, including browser reads.
-function sharedDownload(state,key,signal,host,stage){
+// One native request per cache miss, shared by preview, export and conversation.
+function sharedDownload(state,key,signal,stage){
   signal.throwIfAborted();
   let task=state.pending.get(key);
   if(!task){
     const ctrl=new AbortController();
-    task={ctrl,users:0,listeners:new Set(),phase:'准备读取'};
+    task={ctrl,users:0,listeners:new Set(),phase:'Obsidian 请求'};
     state.pending.set(key,task);
     const tell=phase=>{task.phase=phase;for(const listener of task.listeners)listener(phase);};
-    task.promise=readRemote(host,key,ctrl.signal,tell)
-      .then(async ({blob,origin})=>{
-        tell('处理图片');
-        const url=await encodedImage(blob,ctrl.signal);
-        ctrl.signal.throwIfAborted();
-        rememberImage(state,key,url);
-        return {url,origin};
-      }).finally(()=>{if(state.pending.get(key)===task)state.pending.delete(key);});
+    task.promise=downloadImage(key,ctrl.signal).catch(e=>{
+      ctrl.signal.throwIfAborted();
+      throw Error('Obsidian '+transportError(e)+'。请检查图片访问权限或在预览里补图');
+    }).then(async blob=>{
+      tell('处理图片');
+      const url=await encodedImage(blob,ctrl.signal);
+      ctrl.signal.throwIfAborted();
+      rememberImage(state,key,url);
+      return {url,origin:'Obsidian 请求'};
+    }).finally(()=>{if(state.pending.get(key)===task)state.pending.delete(key);});
   }
   task.users++;task.listeners.add(stage);stage(task.phase);
   return new Promise((resolve,reject)=>{
@@ -451,16 +362,14 @@ async function resolveRemote(app,note,item,signal,host,stage){
   const url=sessionImage(state,key);
   if(url)return {url,origin:'会话缓存'};
   if(note.cacheOnly)throw Error('没有可读取的缓存。取消「仅用缓存」后重试，或选择本地图片。');
-  return sharedDownload(state,key,signal,host,stage);
+  return sharedDownload(state,key,signal,stage);
 }
 function imageSummary(note){
   const rows=note?.images.filter(x=>x.enabled&&x.remote&&!x.substituted)||[];
   if(!rows.length)return '';
   const ready=rows.filter(x=>x.cached);
-  const online=ready.filter(x=>['联网下载','浏览器联网'].includes(x.origin)).length;
-  const unknown=ready.filter(x=>['浏览器读取','Obsidian 请求'].includes(x.origin)).length;
-  const totals=unknown?'确认复用 '+(ready.length-online-unknown)+' · 来源未确认 '+unknown+' · 确认下载 '+online:
-    '复用 '+(ready.length-online)+' · 下载 '+online;
+  const native=ready.filter(x=>x.origin==='Obsidian 请求').length;
+  const totals='复用 '+(ready.length-native)+' · 原生请求 '+native;
   return ready.length===rows.length?totals:'外链已就绪 '+ready.length+'/'+rows.length;
 }
 function itemDetail(item){
@@ -470,7 +379,7 @@ function itemDetail(item){
 
 function imageReport(note){
   // Keep the report local, with no body, prompt, credentials, paths or URL parameters.
-  const lines=['Margin Chat 1.3.0 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
+  const lines=['Margin Chat 1.4.0 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
   for(const [i,item] of note.images.entries()){
     if(!item.remote||!item.enabled)continue;
     const issue=item.error?.match(/HTTP [0-9]{3}|ERR_[A-Z_]+|超时|图像解码失败|没有可读取的缓存/g);
@@ -639,21 +548,117 @@ function failure(code,detail,key) {
   if(key) message=message.split(key).join('***');
   return Error((code?'HTTP '+code+' · ':'')+(hints[code]||'请求未完成。')+' '+message.replace(/sk-[a-z0-9_-]+/ig,'***'));
 }
-// Node transport avoids browser CORS. Never follow a redirect with a credential.
-async function request(config,key,body,signal,update) {
-  const url=new URL(endpoint(config.base)+(body?(config.api==='responses'?'/responses':'/chat/completions'):'/models'));
-  const headers={'Accept':body?'text/event-stream, application/json':'application/json'};
-  if (key) headers.Authorization='Bearer '+key;
-  const json=body?JSON.stringify(body):null;
-  if(json) {headers['Content-Type']='application/json';headers['Content-Length']=Buffer.byteLength(json);}
-  const res=await new Promise((resolve,reject)=>{
-    const req=require(url.protocol==='https:'?'https':'http').request(url,{method:body?'POST':'GET',signal,headers},resolve);
-    req.setTimeout(body?150000:20000,()=>req.destroy(Error('等待服务响应超时，请检查网络与服务地址。')));
-    req.on('error',reject);req.end(json);
+// Use the desktop session's Chromium network stack. Choose before dispatch:
+// never replay a failed POST or change the user's proxy settings.
+function modelChannel(){
+  let electron,remote;
+  try{electron=require('electron');}catch{}
+  try{remote=require('@electron/remote');}catch{
+    try{remote=electron?.remote;}catch{}
+  }
+  let session,client;
+  try{session=remote?.getCurrentWebContents?.()?.session;}catch{}
+  try{session??=remote?.session?.defaultSession||electron?.session?.defaultSession;}catch{}
+  try{
+    const candidate=remote?.net||electron?.net;
+    if(typeof candidate?.request==='function')client=candidate;
+  }catch{}
+  return {session,client};
+}
+function modelUrl(config,chat){
+  return endpoint(config.base)+(chat?(config.api==='responses'?'/responses':'/chat/completions'):'/models');
+}
+async function proxyReport(config){
+  const {session,client}=modelChannel();
+  const name=client?'Electron net':'窗口 fetch';
+  if(!session?.resolveProxy)return name+' 使用系统网络设置，当前窗口无法查询代理规则。';
+  const routes=await Promise.all([false,true].map(async chat=>{
+    const result=await session.resolveProxy(modelUrl(config,chat));
+    return result.split(';').map(part=>part.trim().match(/^(DIRECT|PROXY|HTTPS?|SOCKS[45]?|QUIC)\b/i)?.[1]?.toUpperCase()||'未知').join(' → ');
+  }));
+  return name+' · 模型列表 '+routes[0]+' · 对话 '+routes[1]+'。DIRECT 表示系统规则允许直连。';
+}
+function electronStream(channel,url,options,headersReceived,feed){
+  const {signal,headers,body,method}=options;
+  return new Promise((resolve,reject)=>{
+    signal.throwIfAborted();
+    const req=channel.client.request({url,method,redirect:'error',useSessionCookies:false,
+      ...(channel.session?{session:channel.session}:{})});
+    let settled=false;
+    const cancel=()=>finish(signal.reason);
+    function finish(error){
+      if(settled)return;
+      settled=true;
+      signal.removeEventListener('abort',cancel);
+      if(error){
+        try{req.abort();}catch{}
+        reject(error);
+      }else resolve();
+    }
+    signal.addEventListener('abort',cancel,{once:true});
+    try{
+      req.on('error',finish);
+      req.on('response',res=>{
+        if(settled)return;
+        try{
+          res.on('error',finish);
+          res.on('aborted',()=>finish(Error('服务连接中断。')));
+          headersReceived(res.statusCode,String(res.headers['content-type']||''));
+          res.on('end',()=>finish());
+          res.on('data',bytes=>{
+            if(settled)return;
+            try{feed(bytes);}catch(e){finish(e);}
+          });
+        }catch(e){finish(e);}
+      });
+      req.setHeader('Cache-Control','no-store');
+      for(const [name,value] of Object.entries(headers))req.setHeader(name,value);
+      if(body)req.write(Buffer.from(body,'utf8'));
+      req.end();
+    }catch(e){finish(e);}
   });
-  res.setEncoding('utf8');
-  const ok=res.statusCode>=200 && res.statusCode<300;
-  let sse=ok && body && /text\/event-stream/i.test(res.headers['content-type']||'');
+}
+async function windowStream(url,options,headersReceived,feed){
+  if(typeof window==='undefined'||typeof window.fetch!=='function')throw Error('当前窗口无法使用系统网络接口。');
+  let res;
+  try{
+    res=await window.fetch(url,{...options,redirect:'error',credentials:'omit',
+      cache:'no-store',referrerPolicy:'no-referrer',mode:'cors'});
+  }catch(e){
+    options.signal.throwIfAborted();
+    throw Error('窗口请求失败，请检查系统代理、跨域权限或服务地址是否有跳转。');
+  }
+  headersReceived(res.status,res.headers.get('content-type')||'');
+  if(!res.body)return;
+  const reader=res.body.getReader();
+  try{
+    while(true){
+      const {value,done}=await reader.read();
+      if(done)break;
+      feed(value);
+    }
+  }finally{reader.releaseLock();}
+}
+async function request(config,key,body,signal,update) {
+  signal.throwIfAborted();
+  const url=modelUrl(config,!!body);
+  const headers={'Accept':body?'text/event-stream, application/json':'application/json'};
+  if(key)headers.Authorization='Bearer '+key;
+  if(body)headers['Content-Type']='application/json';
+  const ctrl=new AbortController(),decoder=new TextDecoder();
+  const cancel=()=>ctrl.abort(signal.reason);
+  let timer,statusCode,ok,sse;
+  function resetTimer(){
+    clearTimeout(timer);
+    timer=setTimeout(()=>ctrl.abort(Error('等待服务响应超时，请检查系统代理与服务地址。')),body?150000:20000);
+  }
+  function headersReceived(code,type){
+    statusCode=code;
+    ok=code>=200&&code<300;
+    sse=ok&&body&&/text\/event-stream/i.test(type);
+    if(code>=300&&code<400)throw failure(code,'请直接填写最终地址。',key);
+    resetTimer();
+  }
   let buffer='',out='',done=false,total=0,cut=false;
   function event(line) {
     if(!line.startsWith('data:')) return;
@@ -673,20 +678,39 @@ async function request(config,key,body,signal,update) {
       (['response.output_text.delta','response.refusal.delta'].includes(data.type)?data.delta:null);
     if(typeof delta==='string'&&delta) {out+=delta;update(out);}
   }
-  for await(const chunk of res) {
-    total+=chunk.length;
+  function feed(chunk){
+    ctrl.signal.throwIfAborted();
+    resetTimer();
+    total+=chunk.byteLength;
     if(total>12*1024*1024) throw Error('响应体过大，已停止接收。');
-    buffer+=chunk;
+    buffer+=decoder.decode(chunk,{stream:true});
     if(!sse && ok && body && /^(data:|event:)/.test(buffer.trimStart())) sse=true;
     if(sse) {
       const lines=buffer.split('\n'); buffer=lines.pop();
       for(const line of lines) event(line.trim());
     }
   }
+  const channel=modelChannel();
+  const options={method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:ctrl.signal};
+  signal.addEventListener('abort',cancel,{once:true});
+  resetTimer();
+  try{
+    if(channel.client)await electronStream(channel,url,options,headersReceived,feed);
+    else await windowStream(url,options,headersReceived,feed);
+    ctrl.signal.throwIfAborted();
+    buffer+=decoder.decode();
+  }catch(e){
+    ctrl.signal.throwIfAborted();
+    ctrl.abort();
+    throw e;
+  }finally{
+    clearTimeout(timer);
+    signal.removeEventListener('abort',cancel);
+  }
   if(!sse){
     let data;
-    try {data=JSON.parse(buffer);} catch {throw failure(res.statusCode,'服务未返回 JSON，请检查 Base URL。',key);}
-    if(!ok || data.error) throw failure(res.statusCode,data?.error?.message||data?.message,key);
+    try {data=JSON.parse(buffer);} catch {throw failure(statusCode,'服务未返回 JSON，请检查 Base URL。',key);}
+    if(!ok || data.error) throw failure(statusCode,data?.error?.message||data?.message,key);
     if(!body) return (data.data||[]).map(m=>m.id).filter(Boolean).sort();
     out=responseText(data);cut=data.status==='incomplete'||data.choices?.[0]?.finish_reason==='length';
   } else {
@@ -759,6 +783,18 @@ class Config extends Modal {
       }catch(e){status.textContent='可直接填写模型 ID。'+e.message;}
       finally{load.disabled=false;}
     },'','list');
+    const routing=hint(root,'模型列表与对话跟随系统代理规则。检查规则不会提交密钥或问题。');
+    base.addEventListener('input',()=>routing.textContent='');
+    api.onchange=()=>routing.textContent='';
+    const check=button(actions,'检查代理',async()=>{
+      const cfg=read();
+      check.disabled=true;routing.textContent='正在查询代理规则…';
+      try{
+        const report=await proxyReport(cfg);
+        if(cfg.base===endpoint(base.value)&&cfg.api===api.value)routing.textContent=report;
+      }catch{routing.textContent='无法查询此地址的代理规则。';}
+      finally{check.disabled=false;}
+    },'','network');
     button(actions,'保存',async()=>{
       const cfg=read();
       if(!cfg.model)throw Error('请填写聊天模型 ID。');
