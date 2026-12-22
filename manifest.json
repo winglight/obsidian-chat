@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-chat",
+  "name": "Margin Chat",
+  "version": "1.0.0",
+  "minAppVersion": "1.11.4",
+  "description": "在右侧栏用笔记和插图提问，或将带图号的正文与配图批量导出给 ChatGPT。",
+  "author": "Margin Chat",
+  "isDesktopOnly": true
+}
