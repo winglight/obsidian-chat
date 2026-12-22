@@ -278,10 +278,20 @@ test('seven images only on first turn and explicit reattachment via both protoco
     await panel.onOpen();
     assert.equal(calls.length,mode==='responses'?0:7);
     for(const [i,question] of ['逐图讲解','图 4 的结论是什么？','重看原图','只追问'].entries()){
-      if(i===2)panel.reattach=true;
+      assert.equal(panel.attachmentBar.hidden,false);
+      assert.equal(panel.reattachBtn.disabled,i===0);
+      if(i===2){
+        await panel.reattachBtn.onclick();
+        assert.equal(panel.reattach,true);
+        assert.equal(panel.reattachBtn['aria-pressed'],'true');
+      }
       panel.input.value=question;
       await panel.execute(false);
       assert.equal(calls.length,7);
+      assert.equal(panel.reattach,false);
+      assert.equal(panel.reattachBtn.disabled,false);
+      assert.equal(panel.reattachBtn['aria-pressed'],'false');
+      assert.equal(panel.reattachBtn.lastElementChild.textContent,'本轮附原文和图片');
       const attached=panel.log.children.at(-2).lastElementChild.title==='附图 7 张';
       assert.equal(attached,i%2===0);
       const req=wire.at(-1);
@@ -801,4 +811,65 @@ test('sidebar copy requires no API key, keeps the draft and never submits a mode
   assert.equal(panel.history.length,0);assert.equal(panel.input.value,'请分析');
   assert.equal(panel.bundle,null);assert.equal(panel.run,null);
   await panel.onClose();
+});
+
+test('preset OpenAI protocol and continuation are selectable, persist through save, and reach the request configuration',async()=>{
+  const x=modelFixture(null);
+  const saved=[];
+  const plugin={
+    settings:{provider:'openai',profiles:{openai:{model:'vision'}}},
+    app:{secretStorage:{setSecret(){assert.fail('existing key should be retained');}}},
+    getKey:()=> 'existing-key',
+    async saveData(next){saved.push(next);},notifyPanels(){}
+  };
+  const open=()=>{
+    const dialog=new x.Config(plugin);
+    dialog.titleEl=new NodeStub();dialog.contentEl=new NodeStub();
+    dialog.close=()=>dialog.onClose();
+    dialog.onOpen();
+    return dialog;
+  };
+  const control=(dialog,label)=>dialog.contentEl.children.find(el=>el.firstElementChild?.textContent===label)?.lastElementChild;
+  const save=dialog=>dialog.contentEl.children.flatMap(node=>node.children).find(node=>node.title==='保存').onclick();
+  let dialog=open();
+  let protocol=control(dialog,'接口协议'),retain=control(dialog,'服务端续聊');
+  assert.equal(protocol.value,'responses');
+  assert.notEqual(protocol.disabled,true);
+  assert.equal(retain.disabled,false);
+  assert.equal(retain.value,'off');
+  retain.value='on';
+  await save(dialog);
+  assert.equal(api.profile(plugin.settings).continueOnServer,true);
+  assert.equal(api.profile(plugin.settings).api,'responses');
+  dialog=open();protocol=control(dialog,'接口协议');retain=control(dialog,'服务端续聊');
+  assert.equal(retain.value,'on');
+  protocol.value='chat';protocol.onchange();
+  assert.equal(retain.disabled,true);
+  assert.equal(retain.value,'off');
+  await save(dialog);
+  const cfg=api.profile(plugin.settings);
+  assert.equal(cfg.api,'chat');assert.equal(cfg.continueOnServer,false);
+  assert.equal(cfg.base,'https://api.openai.com/v1');
+  assert.ok(api.payload(cfg,{text:'',pictures:[]},[],'hello').messages);
+  dialog=open();protocol=control(dialog,'接口协议');retain=control(dialog,'服务端续聊');
+  assert.equal(protocol.value,'chat');
+  protocol.value='responses';protocol.onchange();
+  assert.equal(retain.disabled,false);assert.equal(retain.value,'off');
+  retain.value='on';
+  await save(dialog);
+  const next=api.profile(plugin.settings);
+  assert.equal(next.api,'responses');assert.equal(next.continueOnServer,true);
+  assert.equal(api.payload(next,{text:'',pictures:[]},[],'hello').store,true);
+  assert.equal(saved.length,3);
+});
+
+test('provider defaults are preserved with old settings and explicit protocols override each default',()=>{
+  for(const [id,defaultApi] of [['openai','responses'],['gemini','chat'],['ollama','chat'],['custom','chat']]){
+    assert.equal(api.profile({provider:id,profiles:{}}).api,defaultApi);
+    for(const protocol of ['chat','responses']){
+      const cfg=api.profile({provider:id,profiles:{[id]:{api:protocol,continueOnServer:true}}});
+      assert.equal(cfg.api,protocol);
+      assert.equal(cfg.continueOnServer,protocol==='responses');
+    }
+  }
 });

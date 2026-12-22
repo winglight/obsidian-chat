@@ -27,8 +27,9 @@ function secretId(base) {
   return 'margin-chat-'+require('crypto').createHash('sha256').update(endpoint(base)).digest('hex').slice(0,24);
 }
 function profile(settings, id=settings.provider) {
-  const [,base,api]=presets[id], saved=settings.profiles[id] || {};
-  return {id,base:base||saved.base||'', api:base?api:(saved.api==='responses'?'responses':'chat'), model:saved.model||'',continueOnServer:(base?api:saved.api)==='responses'&&saved.continueOnServer===true};
+  const [,base,defaultApi]=presets[id], saved=settings.profiles[id] || {};
+  const api=['chat','responses'].includes(saved.api)?saved.api:defaultApi;
+  return {id,base:base||saved.base||'',api,model:saved.model||'',continueOnServer:api==='responses'&&saved.continueOnServer===true};
 }
 function cleanText(raw) {
   // Strip frontmatter and Obsidian/HTML comments. Keep code visible.
@@ -378,7 +379,7 @@ function itemDetail(item){
 
 function imageReport(note){
   // Keep the report local, with no body, prompt, credentials, paths or URL parameters.
-  const lines=['Margin Chat 1.5.0 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
+  const lines=['Margin Chat 1.5.1 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
   for(const [i,item] of note.images.entries()){
     if(!item.remote||!item.enabled)continue;
     const issue=item.error?.match(/HTTP [0-9]{3}|ERR_[A-Z_]+|超时|图像解码失败|没有可读取的缓存/g);
@@ -851,11 +852,22 @@ class Config extends Modal {
     const base=field(root,'Base URL');base.value=current.base;base.readOnly=id!=='custom';base.placeholder='https://your-provider.example/v1';
     const api=field(root,'接口协议','select');
     option(api,'chat','Chat Completions');option(api,'responses','Responses');
-    api.value=current.api;api.disabled=id!=='custom';
-    const continuation=el(root,'label','mc-continue');
-    const retain=el(continuation,'input');retain.type='checkbox';retain.checked=current.continueOnServer;
-    el(continuation,'span','','服务端续聊 · 允许服务商保存对话和附图，需支持 previous_response_id，历史仍可能计费。');
-    continuation.hidden=api.value!=='responses';
+    api.value=current.api;
+    hint(root,'默认协议 '+(presets[id][2]==='responses'?'Responses':'Chat Completions')+'。可手动切换，请确认服务商及所选模型支持该协议。');
+    const retain=field(root,'服务端续聊','select');
+    option(retain,'off','关闭 · 本地维护对话记录');
+    option(retain,'on','开启 · 通过响应 ID 续聊');
+    retain.value=current.continueOnServer?'on':'off';
+    const continuation=hint(root,'');
+    const syncContinuation=()=>{
+      const supported=api.value==='responses';
+      if(!supported)retain.value='off';
+      retain.disabled=!supported;
+      continuation.textContent=supported?
+        '开启后允许服务商保存对话和附图，需支持 previous_response_id，历史仍可能计费。':
+        'Chat Completions 不支持此续聊方式。选择 Responses 后可以开启。';
+    };
+    syncContinuation();
     const key=field(root,'API Key'+(id==='ollama'?'（可留空）':''));key.type='password';key.autocomplete='off';
     const saved=hint(root,'');
     const refresh=()=>{
@@ -864,11 +876,11 @@ class Config extends Modal {
       key.placeholder=exists?'已保存，留空沿用':'输入服务商密钥';
       saved.textContent=exists?'已关联此地址的密钥。输入新值可替换。':'密钥保存到 Obsidian 密钥库，按服务地址区分。';
     };
-    base.oninput=()=>{key.value='';retain.checked=false;refresh();};refresh();
+    base.oninput=()=>{key.value='';retain.value='off';refresh();};refresh();
     const model=field(root,'聊天模型 ID');model.value=current.model;model.placeholder='手动输入，或从下方获取';
     const list=el(root,'select');list.hidden=true;list.onchange=()=>{if(list.value)model.value=list.value;};
     const status=hint(root,'图文提问需要视觉模型。模型列表可能包含纯文本模型。');
-    const read=()=>({base:endpoint(base.value),api:api.value,model:model.value.trim(),continueOnServer:api.value==='responses'&&retain.checked});
+    const read=()=>({base:endpoint(base.value),api:api.value,model:model.value.trim(),continueOnServer:api.value==='responses'&&retain.value==='on'});
     const actions=el(root,'div','mc-row');
     const load=button(actions,'获取模型',async()=>{
       const cfg=read();load.disabled=true;list.hidden=true;status.textContent='正在查询模型列表…';
@@ -885,7 +897,7 @@ class Config extends Modal {
     },'','list');
     const routing=hint(root,'模型列表与对话跟随系统代理规则。检查规则不会提交密钥或问题。');
     base.addEventListener('input',()=>routing.textContent='');
-    api.onchange=()=>{routing.textContent='';retain.checked=false;continuation.hidden=api.value!=='responses';};
+    api.onchange=()=>{routing.textContent='';syncContinuation();};
     const check=button(actions,'检查代理',async()=>{
       const cfg=read();
       check.disabled=true;routing.textContent='正在查询代理规则…';
@@ -1116,6 +1128,11 @@ class Panel extends ItemView {
     this.copyOptions=el(root,'div','mc-copy-options');
     this.status=el(root,'div','mc-status');this.status.setAttribute('role','status');
     const composer=el(root,'div','mc-compose');
+    this.attachmentBar=el(composer,'div','mc-attachment-actions');
+    this.reattachBtn=button(this.attachmentBar,'本轮附原文和图片',()=>{
+      if(this.run||!this.bundle)return;
+      this.reattach=!this.reattach;this.update();
+    },'mc-reattach','square');
     this.input=el(composer,'textarea');this.input.rows=3;this.input.placeholder='输入问题，Enter 发送…';
     this.input.setAttribute('aria-label','问题');
     this.input.onkeydown=e=>{
@@ -1215,12 +1232,6 @@ class Panel extends ItemView {
       warn.title=n.issues.join('\n');
     }
     if(!this.bundle)hint(box,'固定快照 · 编辑或切换笔记后点刷新');
-    else{
-      const label=el(box,'label','mc-cache-only');
-      const check=el(label,'input');check.type='checkbox';check.checked=this.reattach;
-      check.onchange=()=>{this.reattach=check.checked;this.update();};
-      el(label,'span','',this.bundle.pictures.length?'本轮附原文和图片':'本轮附原文');
-    }
   }
   update(){
     const cfg=profile(this.plugin.settings),busy=!!this.run;
@@ -1230,6 +1241,17 @@ class Panel extends ItemView {
     this.send.setAttribute('aria-label',busy?'停止':'发送');this.send.title=busy?'停止':'发送';
     setIcon(this.send.firstElementChild,busy?'square':'arrow-up');
     this.input.disabled=busy;this.copyBtn.disabled=busy||!this.note;this.copyOptions.inert=busy;
+    this.attachmentBar.hidden=!this.note;
+    this.reattachBtn.disabled=busy||!this.bundle;
+    const selected=!!this.note&&(!this.bundle||this.reattach);
+    const label=this.bundle?
+      (this.bundle.pictures.length?'本轮附原文和图片':'本轮附原文'):
+      '首轮自动附上已选资料';
+    this.reattachBtn.lastElementChild.textContent=label;
+    this.reattachBtn.title=label;
+    this.reattachBtn.setAttribute('aria-label',label);
+    this.reattachBtn.setAttribute('aria-pressed',String(selected));
+    setIcon(this.reattachBtn.firstElementChild,selected?'square-check':'square');
     this.model.disabled=busy;this.fresh.disabled=busy;this.context.inert=busy;
     this.start.inert=busy;
     const dest=cfg.model?new URL(cfg.base).host:'未配置 API';
