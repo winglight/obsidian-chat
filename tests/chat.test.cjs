@@ -6,7 +6,7 @@ const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
 const stub={Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
   PluginSettingTab:class{},Modal:class{},MarkdownView:class{},setIcon(){},Notice:class{}};
 const api=new Function('require','module',source+
-  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary};')
+  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,imageLookup,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary,imageReport};')
   (id=>id==='obsidian'?stub:require(id),{});
 const note={basename:'样本',path:'notes/test.md',extension:'md'};
 const a={path:'img/截图 1.png',extension:'png',stat:{mtime:1}};
@@ -413,4 +413,147 @@ test('waits for an already loading visible image without initiating another load
   assert.equal((await pending).pictures.length,1);
   assert.equal(n.images[0].origin,'笔记已显示');
   assert.equal(calls.length,0);
+});
+
+function nativeApi(requestUrl){
+  return new Function('require','module',source+
+    '\nreturn {Panel,MarginChat,prepare,loadPictures,imageSummary,withDeadline};')
+    (id=>id==='obsidian'?{...stub,requestUrl}:require(id),{});
+}
+const mediaUrls=Array.from({length:8},(_,i)=>'https://pbs.twimg.com/media/chart'+i+'?format=png&name=large');
+function clippedHost(t,urls,fetch){
+  canvasStub(t);
+  const make=global.document.createElement;
+  global.document.createElement=()=>{
+    const c=make(),ctx=c.getContext();
+    ctx.getImageData=()=>{throw new DOMException('cross origin','SecurityError');};
+    c.getContext=()=>ctx;
+    return c;
+  };
+  const host=noteHost(urls.map(displayed)),win=host.workspace.getLeavesOfType()[0].view.contentEl.ownerDocument.defaultView;
+  win.fetch=fetch;
+  return {host,win};
+}
+test('eight displayed but canvas-blocked X images use Chromium HTTP cache; progress follows completions',async t=>{
+  const calls=await imageFixture(t,(_,res)=>res.end(png));
+  const seen=[],events=[],complete=[];
+  const {host,win}=clippedHost(t,mediaUrls,async (key,options)=>{
+    assert.equal(options.cache,'force-cache');assert.equal(options.credentials,'omit');
+    assert.equal(options.referrerPolicy,'no-referrer');assert.equal(options.redirect,'error');
+    assert.equal(options.mode,'cors');
+    seen.push(key);
+    if(key===mediaUrls[0])await new Promise(ok=>setTimeout(ok,20));
+    return new Response(png);
+  });
+  win.performance={now:()=>100,getEntriesByName:()=>[{initiatorType:'fetch',startTime:101,deliveryType:'cache'}]};
+  const n=makeNote(host,mediaUrls);
+  const b=await api.prepare(host,n,false,new AbortController().signal,s=>events.push(s),
+    i=>complete.push({i,ready:n.images.filter(x=>x.cached).length}));
+  assert.equal(b.pictures.length,8);
+  assert.deepEqual(b.pictures.map(x=>x.number),[1,2,3,4,5,6,7,8]);
+  assert.ok(n.images.every(i=>i.trace.includes('跨域限制，无法读取画面')&&i.origin==='HTTP 缓存'));
+  assert.deepEqual(seen.sort(),mediaUrls.slice().sort());
+  assert.equal(api.imageSummary(n),'复用 8 · 下载 0');
+  assert.ok(events[0].startsWith('就绪 0/8'));assert.equal(events.at(-1),'就绪 8/8');
+  assert.equal(complete.length,8);assert.ok(complete.every((x,i)=>x.ready>=i+1));
+  assert.ok(Array.from({length:8},(_,i)=>events.some(s=>s.startsWith('就绪 '+(i+1)+'/8'))).every(Boolean));
+  assert.notEqual(complete[0].i,0);
+  assert.equal((await getPictures(host,n,true)).pictures.length,8);
+  assert.equal(seen.length,8);assert.equal(calls.length,0);
+});
+test('browser CORS failure uses Obsidian requestUrl for all eight images; no Node direct, chat and follow-up include all eight',async t=>{
+  const direct=await imageFixture(t,(_,res)=>res.end(png));
+  const {host}=clippedHost(t,mediaUrls,async()=>{throw new TypeError('Failed to fetch');});
+  const native=[],sent=[];
+  let release;
+  const gate=new Promise(ok=>release=ok);
+  const x=nativeApi(async param=>{
+    native.push(param.url);assert.deepEqual(Object.keys(param).sort(),['method','throw','url']);
+    if(param.url===mediaUrls[7])await gate;
+    return {status:200,arrayBuffer:Uint8Array.from(png).buffer};
+  });
+  const base=await server(t,(req,res)=>{
+    let raw='';req.on('data',c=>raw+=c);
+    req.on('end',()=>{sent.push(JSON.parse(raw));res.end('{"output_text":"测试回答"}');});
+  });
+  const plugin=new x.MarginChat();
+  plugin.app=host;host.secretStorage={getSecret(){return 'test-key';}};
+  plugin.capture=()=>makeNote(host,mediaUrls);
+  plugin.settings={provider:'custom',profiles:{custom:{base,model:'test',api:'responses'}}};
+  const panel=new x.Panel({app:host,root:new NodeStub()},plugin);
+  await panel.onOpen();
+  panel.input.value='说明图片';
+  const run=panel.execute(false);
+  try{
+    for(let i=0;i<100&&!panel.summary.textContent.includes('7/8');i++)await new Promise(ok=>setTimeout(ok,2));
+    assert.match(panel.summary.textContent,/7\/8/);
+    assert.match(panel.status.textContent,/就绪 7\/8.*Obsidian 请求/);
+    assert.equal(panel.tiles[0].children[0].src,'data:image/png;base64,'+png.toString('base64'));
+    assert.equal(sent.length,0);
+  }finally{release();await run;}
+  panel.input.value='追问第 8 张';await panel.execute(false);
+  assert.equal(sent.length,2);
+  for(const body of sent)assert.equal(body.input[0].content.filter(p=>p.type==='input_image').length,8);
+  assert.equal(native.length,8);assert.equal(direct.length,0);
+  assert.ok(panel.note.images.every(i=>i.origin==='Obsidian 请求'));
+  await panel.onClose();
+});
+test('cache-only blocks both Chromium and native network access, incl. on a tainted image',async t=>{
+  let tries=0;
+  const {host}=clippedHost(t,mediaUrls,async()=>{tries++;return new Response(png);});
+  const x=nativeApi(async()=>{tries++;return {status:200,arrayBuffer:png};});
+  const n=makeNote(host,mediaUrls);n.cacheOnly=true;
+  await assert.rejects(x.prepare(host,n,false,new AbortController().signal,()=>{}),/8 张.*仅用缓存/);
+  assert.equal(tries,0);
+});
+test('failure on both transports is visible and does not trigger Node on pbs.twimg.com',async t=>{
+  const direct=await imageFixture(t,(_,res)=>res.end(png));
+  const {host}=clippedHost(t,mediaUrls,async()=>{throw Error('Failed to fetch');});
+  const x=nativeApi(async()=>{throw Error('net::ERR_PROXY_CONNECTION_FAILED');});
+  const n=makeNote(host,mediaUrls),events=[];
+  await assert.rejects(x.prepare(host,n,false,new AbortController().signal,s=>events.push(s)),/8 张图未就绪.*Obsidian ERR_PROXY_CONNECTION_FAILED/);
+  assert.equal(direct.length,0);assert.equal(events.at(-1),'就绪 0/8 · 失败 8');
+  assert.ok(n.images.every(i=>!i.cached&&i.elapsed>=0));
+});
+test('unknown browser source is not counted as a cache hit; late native response ignored after stop',async t=>{
+  const direct=await imageFixture(t,(_,res)=>res.end(png));
+  const {host}=clippedHost(t,mediaUrls,async key=>{
+    if(key===mediaUrls[0])return new Response(png);
+    throw Error('Failed to fetch');
+  });
+  let started,finish;
+  const waiting=new Promise(ok=>started=ok);
+  const x=nativeApi(()=>new Promise(done=>{finish=done;started();}));
+  const ctrl=new AbortController(),n=makeNote(host,mediaUrls.slice(0,1));
+  await x.prepare(host,n,false,ctrl.signal,()=>{});
+  assert.equal(n.images[0].origin,'浏览器读取');
+  assert.match(x.imageSummary(n),/复用 0.*来源未确认 1/);
+  const later=makeNote(host,[mediaUrls[1]]);
+  const result=x.prepare(host,later,false,ctrl.signal,()=>{});
+  await waiting;ctrl.abort();
+  await assert.rejects(result,{name:'AbortError'});
+  finish({status:200,arrayBuffer:png});await new Promise(ok=>setImmediate(ok));
+  assert.ok(!later.images[0].cached);assert.equal(direct.length,0);
+  await assert.rejects(x.withDeadline(new AbortController().signal,5,()=>new Promise(()=>{})),/超时/);
+});
+
+test('image diagnostics omit path, signed parameters, arbitrary error text and note contents',()=>{
+  const n=makeNote(app,['https://pbs.twimg.com/media/PRIVATE?token=SECRET&format=png']);
+  Object.assign(n.images[0],{error:'net::ERR_PROXY_CONNECTION_FAILED https://cdn.example/PRIVATE?token=SECRET',
+    trace:['跨域限制，无法读取画面'],elapsed:120});
+  const message=api.imageReport(n);
+  assert.match(message,/图 1.*pbs\.twimg\.com.*跨域限制.*120 ms.*ERR_PROXY_CONNECTION_FAILED/);
+  assert.doesNotMatch(message,/PRIVATE|SECRET|token|样本|test\.md|https:/);
+});
+test('asynchronous canvas encoding avoids synchronous conversion',async t=>{
+  canvasStub(t);
+  const create=global.document.createElement;
+  global.document.createElement=()=>{
+    const c=create();c.toBlob=(done,type)=>setImmediate(()=>done(new Blob([png],{type})));
+    c.toDataURL=()=>{throw Error('unexpected sync encoding');};return c;
+  };
+  const url=mediaUrls[0],host=noteHost([displayed(url)]),n=makeNote(host,[url]);
+  n.cacheOnly=true;
+  const result=await getPictures(host,n,true);
+  assert.equal(result.pictures[0].url,'data:image/png;base64,'+png.toString('base64'));
 });
