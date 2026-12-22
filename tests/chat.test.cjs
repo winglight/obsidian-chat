@@ -9,7 +9,7 @@ let imageTransport;
 const stub={requestUrl:params=>imageTransport(params),Plugin:class {}, ItemView:class{constructor(leaf){this.app=leaf.app; this.contentEl=leaf.root;}},
   PluginSettingTab:class{},Modal:class{},MarkdownView:class{},setIcon(){},Notice:class{}};
 const api=new Function('require','module','window',source+
-  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,exportFiles,prepare,profile,imageURL,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary,imageReport};')
+  '\nreturn {MarginChat,Panel,parseNote,bodyText,payload,endpoint,secretId,request,clipText,copyBundle,writeClip,sheetPNG,messageMarkdown,prepare,profile,imageURL,publicAddress,downloadImage,Preview,loadPictures,imageSession,sessionImage,rememberImage,imageSummary,imageReport};')
   (id=>id==='obsidian'?stub:require(id),{},testWindow);
 const note={basename:'样本',path:'notes/test.md',extension:'md'};
 const a={path:'img/截图 1.png',extension:'png',stat:{mtime:1}};
@@ -43,8 +43,8 @@ test('responses and chat payloads carry one image per request and preserve quest
   for(const proto of ['responses','chat']){
     const p=api.payload({api:proto,model:'test'},bundle,[{role:'user',content:'第一问'},{role:'assistant',content:'第一答'}],'追问');
     const turns=p.input||p.messages.slice(1);
-    assert.equal(turns[2].content,'追问');assert.equal(turns[1].content,'第一答');
-    assert.equal(turns[0].content[2].type,proto==='responses'?'input_image':'image_url');
+    assert.equal(turns[2].content.at(-1).text,'用户提问\n追问');assert.equal(turns[1].content,'第一答');
+    assert.equal(turns[2].content[2].type,proto==='responses'?'input_image':'image_url');
     assert.equal(JSON.stringify(p).split('base64').length,2);
   }
 });
@@ -53,12 +53,10 @@ test('endpoint validation and key separation',()=>{
   assert.notEqual(api.secretId('https://a.test/v1'),api.secretId('https://b.test/v1'));
   for(const url of ['http://example.com','https://a:b@host','file:///a','https://test.com/?key=abc'])assert.throws(()=>api.endpoint(url));
 });
-test('export writes numbered files locally',async t=>{
-  const dir=await api.exportFiles(bundle,'问题');
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  assert.deepEqual(fs.readdirSync(dir).sort(),['00-note.txt','Fig-02.png']);
-  assert.match(fs.readFileSync(path.join(dir,'00-note.txt'),'utf8'),/问题[\s\S]*资料/);
-  assert.equal(fs.readFileSync(path.join(dir,'Fig-02.png'),'utf8'),'abc');
+test('clipboard text contains question and note but never contains image data or files',()=>{
+  const text=api.clipText(bundle,'问题');
+  assert.match(text,/问题[\s\S]*资料/);assert.doesNotMatch(text,/base64/);
+  assert.doesNotMatch(source,/mkdtemp|writeFile|exportFiles|\.tmpdir\(/);
 });
 async function server(t,handler){
   const srv=http.createServer(handler);
@@ -120,7 +118,7 @@ test('sidebar captures current text after focus change and holds context on foll
   panel.input.value='追问';await panel.execute(false);
   assert.equal(calls.length,2);assert.equal(panel.history.length,4);
   assert.doesNotMatch(JSON.stringify(calls[1]),/其他笔记/);
-  assert.match(JSON.stringify(calls[1]),/未附/);
+  assert.doesNotMatch(JSON.stringify(calls[1]),/图 1 · 未附|样本/);assert.match(JSON.stringify(calls[1]),/提问.*收到.*追问/);
   await panel.onClose();assert.equal(panel.bundle,null);
 });
 test('local image pipeline scales, numbers and releases bitmap resources',async t=>{
@@ -139,8 +137,8 @@ test('local image pipeline scales, numbers and releases bitmap resources',async 
   assert.deepEqual(labels,[]);assert.deepEqual(sizes[0],[2048,1024]);
   n.images[0].enabled=false;
   const exported=await run(true);
-  assert.equal(exported.pictures[0].number,2);assert.deepEqual(labels,['FIG. 02']);
-  assert.deepEqual(sizes[2],[2048,1068]);assert.equal(closed,3);
+  assert.equal(exported.pictures[0].number,2);assert.deepEqual(labels,[]);
+  assert.deepEqual(sizes[2],[2048,1024]);assert.equal(closed,3);
 });
 test('an HTTP redirect does not forward the authorization header',async t=>{
   let hits=0;
@@ -201,7 +199,7 @@ function canvasStub(t){
   t.after(()=>{[global.document,global.createImageBitmap]=saved;});
 }
 const processNote=(n,web=false)=>api.prepare(app,n,web,new AbortController().signal,()=>{});
-test('seven external images export and send in order, one request per source per snapshot',async t=>{
+test('seven external images copy and send in order, one request per source per snapshot',async t=>{
   canvasStub(t);
   const calls=await imageFixture(t,(req,res)=>{
     if(req.url==='/img/2'){res.writeHead(302,{Location:'/image?format=png&sig=a%2Bb'});return res.end();}
@@ -212,10 +210,7 @@ test('seven external images export and send in order, one request per source per
   assert.equal(calls.length,0);
   const archive=await processNote(n,true);
   assert.deepEqual(archive.pictures.map(p=>p.number),[1,2,3,4,5,6,7]);
-  const dir=await api.exportFiles(archive,'');
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  assert.equal(fs.readdirSync(dir).length,8);
-  assert.equal(fs.readFileSync(path.join(dir,'Fig-07.png')).compare(png),0);
+  assert.match(api.clipText(archive,''),/图 7/);
   const chat=await processNote(n);
   for(const apiName of ['responses','chat']){
     const body=JSON.stringify(api.payload({model:'vision',api:apiName},chat,[],'分析'));
@@ -259,7 +254,7 @@ test('a manually selected image can replace a protected link or file URI without
   assert.equal(result.pictures.length,2);assert.doesNotMatch(result.text,/private|protected/);
 });
 
-test('sidebar sends seven actual image parts on first turn and follow-up via both protocols',async t=>{
+test('seven images only on first turn and explicit reattachment via both protocols',async t=>{
   canvasStub(t);
   const calls=await imageFixture(t,(_req,res)=>res.end(png));
   const wire=[];
@@ -282,19 +277,24 @@ test('sidebar sends seven actual image parts on first turn and follow-up via bot
     const panel=new api.Panel({app:plugin.app,root:new NodeStub()},plugin);
     await panel.onOpen();
     assert.equal(calls.length,mode==='responses'?0:7);
-    for(const question of ['逐图讲解','图 4 的结论是什么？']){
+    for(const [i,question] of ['逐图讲解','图 4 的结论是什么？','重看原图','只追问'].entries()){
+      if(i===2)panel.reattach=true;
       panel.input.value=question;
       await panel.execute(false);
       assert.equal(calls.length,7);
-      assert.equal(panel.log.children.at(-2).lastElementChild.title,'附图 7 张');
+      const attached=panel.log.children.at(-2).lastElementChild.title==='附图 7 张';
+      assert.equal(attached,i%2===0);
       const req=wire.at(-1);
       const resp=mode==='responses';
       assert.equal(req.path,resp?'/v1/responses':'/v1/chat/completions');
       assert.doesNotMatch(JSON.stringify(req.body),/media\.example|signature=|SECRET/);
       const turns=resp?req.body.input:req.body.messages.slice(1);
-      assert.equal(turns.length,question==='逐图讲解'?1:3);
+      assert.equal(turns.length,i*2+1);
       assert.ok(JSON.stringify(turns.at(-1)).includes(question));
-      const parts=turns[0].content;
+      if(i%2){
+        assert.doesNotMatch(JSON.stringify(req.body),/data:image|样本|图 7/);continue;
+      }
+      const parts=turns.at(-1).content;
       const pictures=parts.filter(p=>p.type===(resp?'input_image':'image_url'));
       assert.equal(pictures.length,7);
       pictures.forEach((p,i)=>{
@@ -305,7 +305,7 @@ test('sidebar sends seven actual image parts on first turn and follow-up via bot
     }
     await panel.onClose();
   }
-  assert.equal(wire.length,4);
+  assert.equal(wire.length,8);
 });
 
 function noteHost(images=[],match=async()=>undefined,source=note.path){
@@ -468,7 +468,7 @@ test('all image hosts default to native requests after cache miss, progress foll
   assert.equal((await getPictures(host,n,true)).pictures.length,8);
   assert.equal(seen.length,8);assert.equal(browsers,0);
 });
-test('unreadable canvas uses Obsidian requestUrl for all eight images; no Node direct, chat and follow-up include all eight',async t=>{
+test('unreadable canvas uses Obsidian requestUrl for all eight images; no Node direct, only first turn includes all eight',async t=>{
   const direct=await imageFixture(t,(_,res)=>res.end(png));
   const {host}=clippedHost(t,mediaUrls,async()=>{throw new TypeError('Failed to fetch');});
   const native=[],sent=[];
@@ -500,7 +500,8 @@ test('unreadable canvas uses Obsidian requestUrl for all eight images; no Node d
   }finally{release();await run;}
   panel.input.value='追问第 8 张';await panel.execute(false);
   assert.equal(sent.length,2);
-  for(const body of sent)assert.equal(body.input[0].content.filter(p=>p.type==='input_image').length,8);
+  assert.equal(sent[0].input[0].content.filter(p=>p.type==='input_image').length,8);
+  assert.doesNotMatch(JSON.stringify(sent[1]),/input_image|base64|样本/);
   assert.equal(native.length,8);assert.equal(direct.length,0);
   assert.ok(panel.note.images.every(i=>i.origin==='Obsidian 请求'));
   await panel.onClose();
@@ -618,7 +619,7 @@ test('desktop session routes model list and both protocols through a loopback fi
     const submitted=panel.execute(false);
     try{
       for(let i=0;i<200&&panel.status.textContent!=='回答中…';i++)await new Promise(ok=>setTimeout(ok,5));
-      assert.equal(panel.log.lastElementChild.lastElementChild.textContent,'第一段');
+      assert.equal(panel.log.lastElementChild.lastElementChild.lastElementChild.textContent,'第一段');
       assert.equal(panel.history.length,0);
       assert.ok(JSON.parse(calls.at(-1).body).stream);
     }finally{
@@ -692,4 +693,112 @@ test('proxy button checks both current URLs, without credentials, model requests
   const text=dialog.contentEl.children.map(n=>n.textContent).join(' ');
   assert.match(text,/模型列表 DIRECT.*对话 HTTPS/);assert.doesNotMatch(text,/private-key|gateway\.invalid|8080/);
   dialog.onClose();
+});
+
+test('stateless context is limited, server retention requires opt-in and only sends the new question',()=>{
+  const cfg={api:'responses',model:'vision'};
+  const turns=Array.from({length:20},(_,i)=>({role:i%2?'assistant':'user',content:'轮次'+i}));
+  const empty={text:'',pictures:[]};
+  const local=api.payload(cfg,empty,turns,'再问','resp_unused');
+  assert.equal(local.store,false);assert.equal(local.input.length,17);
+  assert.equal(local.input[0].content,'轮次4');
+  assert.ok(!local.previous_response_id);
+  const remote=api.payload({...cfg,continueOnServer:true},empty,turns,'再问','resp_user');
+  assert.deepEqual(remote.input,[{role:'user',content:'再问'}]);
+  assert.equal(remote.previous_response_id,'resp_user');assert.equal(remote.store,true);
+  assert.equal(api.profile({provider:'openai',profiles:{}}).continueOnServer,false);
+});
+test('opt-in Responses sidebar chains SSE and JSON IDs and forgets them on reset',async t=>{
+  const bodies=[];
+  const base=await server(t,(req,res)=>{
+    let raw='';req.on('data',c=>raw+=c);req.on('end',()=>{
+      bodies.push(JSON.parse(raw));
+      if(bodies.length===1){
+        res.setHeader('Content-Type','text/event-stream');
+        res.end('data: {"type":"response.created","response":{"id":"resp_sse"}}\n\ndata: {"type":"response.output_text.delta","delta":"第一答"}\n\ndata: {"type":"response.completed"}\n\n');
+      }else res.end('{"id":"resp_json","output_text":"续答"}');
+    });
+  });
+  const plugin=new api.MarginChat();
+  plugin.app={secretStorage:{getSecret:()=>''}};plugin.capture=()=>api.parseNote(app,note,'独有原文');
+  plugin.settings={provider:'custom',profiles:{custom:{base,model:'vision',api:'responses',continueOnServer:true}}};
+  const panel=new api.Panel({app:plugin.app,root:new NodeStub()},plugin);
+  await panel.onOpen();
+  for(const question of ['第一问','第二问','第三问']){
+    panel.input.value=question;await panel.execute(false);
+  }
+  assert.equal(bodies[0].store,true);assert.match(JSON.stringify(bodies[0]),/独有原文/);
+  assert.equal(bodies[1].previous_response_id,'resp_sse');assert.equal(bodies[2].previous_response_id,'resp_json');
+  assert.deepEqual(bodies[1].input,[{role:'user',content:'第二问'}]);
+  panel.reset(plugin.capture());panel.input.value='新会话';await panel.execute(false);
+  assert.equal(bodies[3].previous_response_id,undefined);
+  await panel.onClose();
+});
+test('markdown preserves tables and Mermaid, adapts math, and keeps plugin code inert',()=>{
+  const input=['**粗体**','|a|b|','|---|---|','|1|2|','\\(R^2\\)','\\[x+y\\]',
+    '~~~mermaid','graph LR','A --> B','~~~','~~~dataviewjs','alert(1)','~~~',
+    '![tracking](https://cdn.example/pixel)','<img src="url">'].join('\n');
+  const result=api.messageMarkdown(input);
+  assert.match(result,/\*\*粗体\*\*\n\|a\|b\|/);assert.match(result,/\$R\^2\$\n\$\$x\+y\$\$/);
+  assert.match(result,/~~~mermaid\ngraph LR\nA --> B/);assert.doesNotMatch(result,/dataviewjs|<img/);
+  assert.match(result,/\\!\[tracking/);
+  assert.doesNotMatch(api.messageMarkdown(input,true),/~~~mermaid/);
+});
+test('messages render via Obsidian with original Markdown copied and components released',async()=>{
+  const painted=[],active=new Set();let copied;
+  class Widget extends NodeStub{
+    constructor(){super();this.ownerDocument={createElement:()=>new Widget()};this.classList.remove=()=>{};}
+    querySelectorAll(){return [];}
+    replaceChildren(...nodes){this.children=nodes;}
+    remove(){}
+  }
+  const obsidian={...stub,Component:class{},MarkdownRenderer:{async render(app,md,node,path,child){
+    assert.ok(active.has(child));painted.push(md);node.textContent='RENDERED';
+  }}};
+  const Panel=new Function('module','require','navigator',source+'\nreturn Panel;')({},
+    id=>id==='obsidian'?obsidian:require(id),{clipboard:{writeText:value=>copied=value}});
+  const panel=new Panel({app,root:new Widget()},{});
+  panel.log=new Widget();panel.addChild=c=>{active.add(c);return c;};panel.removeChild=c=>active.delete(c);
+  const m=panel.bubble('AI','…'),raw='**加粗** \\(R^2\\)\n~~~mermaid\ngraph LR\nA-->B\n~~~';
+  await m.view.set(raw,true);
+  assert.equal(painted.length,1);assert.match(painted[0],/\$R\^2\$/);
+  assert.equal(m.card.lastElementChild.lastElementChild.textContent,'RENDERED');
+  await m.card.firstElementChild.lastElementChild.onclick();assert.equal(copied,raw);
+  assert.equal(active.size,1);panel.clearMessages();assert.equal(active.size,0);
+});
+test('clipboard writes one mixed item with all eight labels and the original question, text-only notes skip canvas',async()=>{
+  const labels=[],writes=[];let closed=0;
+  const ctx={measureText:()=>({width:15}),fillRect(){},scale(){},drawImage(){},fillText:s=>labels.push(s)};
+  const doc={createElement:()=>({getContext:()=>ctx,toBlob:cb=>cb(new Blob([png],{type:'image/png'}))})};
+  const nav={clipboard:{write:items=>writes.push(items),writeText:text=>writes.push(text)}};
+  const copy=new Function('module','require','document','navigator','ClipboardItem','createImageBitmap',
+    source+'\nreturn copyBundle;')({},id=>id==='obsidian'?stub:require(id),doc,nav,
+      class {constructor(data){this.data=data;}},async()=>({width:960,height:500,close(){closed++;}}));
+  const pictures=Array.from({length:8},(_,i)=>({number:i+1,url:'data:image/png;base64,'+png.toString('base64')}));
+  const ctrl=new AbortController();
+  const result=await copy({text:'笔记',pictures},'问题',ctrl.signal);
+  assert.equal(result.short,false);assert.equal(writes[0].length,1);
+  const item=writes[0][0].data;
+  assert.match(await item['text/plain'].text(),/问题[\s\S]*笔记/);
+  assert.equal(item['image/png'].type,'image/png');
+  assert.deepEqual(labels.filter(x=>/^图 \d+$/.test(x)),pictures.map(x=>'图 '+x.number));
+  assert.equal(closed,16);
+  await copy({text:'只复制文字',pictures:[]},'',ctrl.signal);assert.equal(writes[1],'只复制文字');
+  ctrl.abort();await assert.rejects(copy({text:'不能写入',pictures:[]},'',ctrl.signal),{name:'AbortError'});
+  assert.equal(writes.length,2);
+});
+test('sidebar copy requires no API key, keeps the draft and never submits a model request',async()=>{
+  const writes=[];
+  const Panel=new Function('module','require','navigator',source+'\nreturn Panel;')({},
+    id=>id==='obsidian'?stub:require(id),{clipboard:{writeText:t=>writes.push(t)}});
+  const plugin={settings:{provider:'openai',profiles:{}},capture:()=>api.parseNote(app,note,'复制原文'),
+    getKey(){throw Error('unexpected model access');}};
+  const panel=new Panel({app,root:new NodeStub()},plugin);
+  await panel.onOpen();panel.input.value='请分析';
+  assert.equal(panel.copyBtn.title,'复制正文、输入框中的问题及配图，不生成文件');
+  await panel.copyBtn.onclick();
+  assert.equal(writes.length,1);assert.match(writes[0],/请分析[\s\S]*复制原文/);
+  assert.equal(panel.history.length,0);assert.equal(panel.input.value,'请分析');
+  assert.equal(panel.bundle,null);assert.equal(panel.run,null);
+  await panel.onClose();
 });
