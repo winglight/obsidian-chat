@@ -2,6 +2,22 @@
 
 一个用于 Obsidian 桌面版的中文侧栏助手。把笔记正文、选区和多张本地或外链插图发给视觉模型，也可复制到剪贴板后粘贴到 ChatGPT。无须其他插件、npm 安装或编译。
 
+## 实机截图
+
+### 图文笔记与 AI 对话侧栏
+
+在同一个 Obsidian 窗口阅读正文、选择配图并向模型提问，也可一键复制到 ChatGPT。
+
+![Margin Chat 侧栏与含 10 张插图的笔记](docs/screenshots/sidebar.webp)
+
+### 模型设置
+
+可选择服务商、接口协议、模型及服务端续聊选项，亦可查看系统代理规则。
+
+![Margin Chat 模型设置](docs/screenshots/model-settings.webp)
+
+*以上为用户提供的真实桌面端中文界面截图（2026-12-26）。笔记中的示例剪藏图署名 @tuanle。截图未显示 API Key。*
+
 ## 1.5.1 · 设置与附图控件修复
 
 - 所有服务商的接口协议下拉框均可选择 Responses 或 Chat Completions。沿用原有默认协议，保存后会记住手动选择。请确认服务商支持选用的协议。
