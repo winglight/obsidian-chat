@@ -1,7 +1,7 @@
 {
   "id": "obsidian-chat",
   "name": "Margin Chat",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "minAppVersion": "1.11.4",
   "description": "在右侧栏用笔记、本地图片和外链图片提问，或复制正文与配图给 ChatGPT。",
   "author": "Margin Chat",

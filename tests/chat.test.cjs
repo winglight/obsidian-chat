@@ -873,3 +873,179 @@ test('provider defaults are preserved with old settings and explicit protocols o
     }
   }
 });
+
+function editableHost(plugin,original){
+  let contents=original,activeFile=note,active=null,views,reads=0;
+  const view=new stub.MarkdownView();
+  view.file=note;view.getViewData=()=>original;
+  view.getMode=()=> 'source';
+  view.editor={getValue(){reads++;return contents;}};
+  views=[{view}];
+  const host={...app,vault:{...app.vault},secretStorage:{getSecret:()=>''},workspace:{
+    getActiveViewOfType:()=>active,getActiveFile:()=>activeFile,getLeavesOfType:()=>views,
+    getMostRecentLeaf:()=>({view:active||view})
+  }};
+  plugin.app=host;plugin.lastMarkdownView=view;
+  return {host,view,edit:value=>contents=value,reads:()=>reads,setActive:value=>active=value,
+    setFile:value=>activeFile=value,setViews:value=>views=value};
+}
+function copyFixture(t){
+  const writes=[],labels=[];
+  const ctx={measureText:()=>({width:15}),fillRect(){},scale(){},drawImage(){},fillText:s=>labels.push(s)};
+  const doc={createElement:()=>({getContext:()=>ctx,toBlob:cb=>cb(new Blob([png],{type:'image/png'}))})};
+  const nav={clipboard:{write:items=>writes.push(items[0].data),writeText:text=>writes.push(text)}};
+  const hits=[];
+  const obsidian={...stub,requestUrl:async ({url})=>{
+    hits.push(url);return /\/bad-/.test(url)?{status:403}:{status:200,arrayBuffer:png};
+  }};
+  const x=new Function('require','module','window','document','navigator','ClipboardItem','createImageBitmap',
+    source+'\nreturn {Panel,MarginChat};')(id=>id==='obsidian'?obsidian:require(id),{},testWindow,doc,nav,
+      class{constructor(data){this.data=data;}},async()=>({width:20,height:20,close(){}}));
+  return {...x,writes,labels,hits};
+}
+const editUrls=Array.from({length:14},(_,i)=>'https://pbs.twimg.com/media/'+(i<8?'good-':'bad-')+(i+1)+'?format=png');
+const editMarkdown=(text,urls)=>text+'\n'+urls.map(url=>'![]('+url+')').join('\n');
+
+test('refresh and copy use unsaved editor text: 14 images, 6 failures, delete/reorder and reuse 8 good images',async t=>{
+  const x=copyFixture(t);
+  const plugin=new x.MarginChat();
+  const h=editableHost(plugin,editMarkdown('应删正文',editUrls));
+  plugin.settings={provider:'openai',profiles:{}};
+  const panel=new x.Panel({app:h.host,root:new NodeStub()},plugin);
+  await panel.onOpen();panel.input.value='我的草稿';
+  assert.equal(panel.note.images.length,14);
+  await panel.copyBtn.onclick();
+  assert.equal(x.writes.length,0);
+  assert.equal(x.hits.length,14);
+  assert.equal(panel.note.images.filter(i=>i.error).length,6);
+  assert.match(panel.status.textContent,/6 张图未就绪/);
+  const remaining=editUrls.slice(0,8).reverse();
+  h.edit(editMarkdown('修改后的正文',remaining));
+  panel.note.cacheOnly=true;
+  // Exercise the actual toolbar click while the sidebar (not editor) has focus.
+  const refresh=panel.context.firstElementChild.children.find(node=>node.title==='重新载入当前笔记');
+  assert.ok(refresh);await refresh.onclick();
+  assert.equal(panel.input.value,'我的草稿');
+  assert.equal(panel.note.images.length,8);
+  assert.equal(panel.note.cacheOnly,true);
+  assert.deepEqual(panel.note.images.map(i=>i.remote),remaining);
+  assert.deepEqual(panel.note.images.map(i=>i.cached.number),[1,2,3,4,5,6,7,8]);
+  assert.equal(panel.note.images.filter(i=>i.error).length,0);
+  assert.equal(panel.tiles.length,8);
+  assert.match(panel.summary.textContent,/复用 8 · 原生请求 0/);
+  await panel.copyBtn.onclick();
+  assert.equal(x.hits.length,14);assert.equal(x.writes.length,1);
+  assert.match(await x.writes[0]['text/plain'].text(),/我的草稿[\s\S]*修改后的正文/);
+  assert.doesNotMatch(await x.writes[0]['text/plain'].text(),/应删正文|图 9/);
+  assert.deepEqual(x.labels.filter(v=>/^图 \d+$/.test(v)),remaining.map((_,i)=>'图 '+(i+1)));
+  await panel.onClose();
+});
+
+test('copy automatically reads the attached note without refresh, drops deleted links, preserves exclusions and never copies another tab',async t=>{
+  const x=copyFixture(t);
+  const plugin=new x.MarginChat(),h=editableHost(plugin,editMarkdown('旧内容',editUrls));
+  plugin.settings={provider:'openai',profiles:{}};
+  const panel=new x.Panel({app:h.host,root:new NodeStub()},plugin);
+  await panel.onOpen();
+  await panel.copyBtn.onclick();
+  assert.equal(x.writes.length,0);
+  panel.note.images[0].enabled=false;
+  const other=new stub.MarkdownView();other.file={...note,basename:'另一笔记',path:'other.md'};
+  other.getViewData=()=> '不得复制的其他笔记';other.editor={getValue:other.getViewData};
+  h.setActive(other);h.setFile(other.file);h.setViews([{view:other},{view:h.view}]);
+  h.edit(editMarkdown('本笔记最新', [editUrls[1],editUrls[0]]));
+  await panel.copyBtn.onclick();
+  assert.equal(x.hits.length,14);assert.equal(x.writes.length,1);
+  assert.equal(panel.note.source,note.path);
+  assert.equal(panel.note.images.length,2);
+  assert.deepEqual(panel.note.images.map(i=>i.enabled),[true,false]);
+  assert.equal(panel.note.images[0].cached.number,1);
+  assert.match(await x.writes[0]['text/plain'].text(),/本笔记最新[\s\S]*图 2 · 未附/);
+  assert.doesNotMatch(await x.writes[0]['text/plain'].text(),/旧内容|不得复制的其他笔记/);
+  // Deleting everything in the editor must not fall back to the stale saved file.
+  h.edit('');
+  await panel.copyBtn.onclick();
+  assert.equal(x.writes[1],'# 样本\n\n');
+  assert.equal(panel.note.images.length,0);assert.equal(x.hits.length,14);
+  await panel.onClose();
+});
+
+test('capture uses the last edited pane of a split note, active editor when available, and reading view in preview',()=>{
+  const plugin=new api.MarginChat(),h=editableHost(plugin,'旧保存内容');
+  h.edit('新编辑内容');
+  const stale=new stub.MarkdownView();stale.file={...note};stale.getViewData=()=> '旧分栏';
+  stale.editor={getValue:stale.getViewData};
+  h.setViews([{view:stale},{view:h.view}]);
+  assert.match(api.bodyText(plugin.capture(true)),/新编辑内容/);
+  h.host.workspace.activeEditor={file:{...note},editor:{getValue:()=> '活跃编辑器内容'}};
+  assert.match(api.bodyText(plugin.capture(true)),/活跃编辑器内容/);
+  h.setActive(h.view);h.view.getMode=()=> 'preview';
+  assert.match(api.bodyText(plugin.capture(true)),/旧保存内容/);
+  h.setActive(null);h.host.workspace.activeEditor=null;h.view.getMode=()=> 'source';
+  h.setFile(null);
+  assert.match(api.bodyText(plugin.capture(true)),/新编辑内容/);
+});
+
+test('copy preserves explicitly selected text, refresh converts to full note, closed note reads latest saved contents',async t=>{
+  const x=copyFixture(t),plugin=new x.MarginChat();
+  const h=editableHost(plugin,'完整正文');
+  plugin.settings={provider:'openai',profiles:{}};
+  const panel=new x.Panel({app:h.host,root:new NodeStub()},plugin);
+  await panel.onOpen();
+  panel.reset(api.parseNote(h.host,note,'手动选择的一段',true));
+  h.edit('修改后的全文');
+  await panel.copyBtn.onclick();
+  assert.match(x.writes[0],/手动选择的一段/);
+  assert.doesNotMatch(x.writes[0],/修改后的全文/);
+  await panel.refreshContext();
+  assert.equal(panel.note.selection,false);
+  assert.match(api.bodyText(panel.note),/修改后的全文/);
+  h.setViews([]);h.host.workspace.getMostRecentLeaf=()=>null;
+  h.host.vault.getAbstractFileByPath=path=>path===note.path?note:null;
+  h.host.vault.read=async file=>{assert.equal(file,note);return '关闭后保存的正文';};
+  await panel.copyBtn.onclick();
+  assert.match(x.writes[1],/关闭后保存的正文/);
+  assert.doesNotMatch(x.writes[1],/修改后的全文/);
+  await panel.onClose();
+});
+
+test('first send uses live editor, copy after a successful chat updates context but only explicit reattachment sends it again',async t=>{
+  const sent=[];
+  const base=await server(t,(req,res)=>{
+    let data='';req.on('data',c=>data+=c);req.on('end',()=>{
+      sent.push(JSON.parse(data));res.end(JSON.stringify({id:'resp_'+sent.length,output_text:'收到'}));
+    });
+  });
+  const x=copyFixture(t),plugin=new x.MarginChat();
+  const h=editableHost(plugin,editMarkdown('旧正文',[editUrls[0],editUrls[13]]));
+  plugin.settings={provider:'custom',profiles:{custom:{base,model:'vision',api:'responses',continueOnServer:true}}};
+  const panel=new x.Panel({app:h.host,root:new NodeStub()},plugin);
+  await panel.onOpen();
+  h.edit(editMarkdown('首轮正文',[editUrls[0]]));
+  panel.input.value='首问';await panel.execute(false);
+  assert.equal(sent.length,1);assert.deepEqual(x.hits,[editUrls[0]]);
+  assert.match(JSON.stringify(sent[0]),/首轮正文/);
+  assert.equal(panel.responseId,'resp_1');
+  const oldBundle=panel.bundle;
+  h.edit(editMarkdown('新改正文',[editUrls[1]]));
+  await panel.copyBtn.onclick();
+  assert.match(await x.writes[0]['text/plain'].text(),/新改正文/);
+  assert.equal(panel.history.length,2);assert.equal(panel.responseId,'resp_1');
+  assert.equal(oldBundle.pictures.length,1);assert.match(oldBundle.text,/首轮正文/);
+  assert.equal(panel.bundle,null);assert.equal(panel.reattach,false);
+  panel.input.value='普通追问';await panel.execute(false);
+  assert.equal(sent[1].previous_response_id,'resp_1');
+  assert.deepEqual(sent[1].input,[{role:'user',content:'普通追问'}]);
+  assert.deepEqual(x.hits,[editUrls[0],editUrls[1]]);
+  h.edit(editMarkdown('再次修改正文',[editUrls[1]]));
+  const refresh=panel.context.firstElementChild.children.find(node=>node.title==='重新载入本对话笔记');
+  assert.ok(refresh);await refresh.onclick();
+  assert.equal(panel.history.length,4);assert.equal(panel.reattach,true);
+  panel.input.value='按新资料问';await panel.execute(false);
+  assert.equal(sent[2].previous_response_id,'resp_2');
+  assert.match(JSON.stringify(sent[2]),/再次修改正文/);
+  assert.equal(sent[2].input[0].content.filter(i=>i.type==='input_image').length,1);
+  assert.deepEqual(x.hits,[editUrls[0],editUrls[1]]);
+  assert.equal(panel.reattach,false);
+  await panel.onClose();
+});

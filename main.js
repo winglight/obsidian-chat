@@ -86,14 +86,45 @@ function parseNote(app, file, raw, selection=false) {
     } else {
       if (!seen.has(key)) {
         seen.set(key,images.length);
-        images.push(item);
+        images.push({...item,key});
       }
       parts.push({index:seen.get(key),alt});
     }
     last=pattern.lastIndex;
   }
   parts.push(text.slice(last));
-  return {title:file.basename,source:file.path,selection,images,parts,issues};
+  return {title:file.basename,source:file.path,selection,sourceText:text,images,parts,issues};
+}
+
+// The editor is the source of truth for unsaved edits. Keep snapshot identity
+// separate from image numbers, failures and per-image user selections.
+function sameSnapshot(old,next){
+  return old.source===next.source&&old.title===next.title&&old.selection===next.selection&&
+    old.sourceText===next.sourceText&&JSON.stringify(old.issues)===JSON.stringify(next.issues)&&
+    old.images.length===next.images.length&&old.images.every((item,i)=>
+      item.key===next.images[i].key&&item.mtime===next.images[i].mtime);
+}
+function reconcileNote(old,next){
+  next.cacheOnly=!!old.cacheOnly;
+  if(old.source!==next.source)return next;
+  const previous=new Map(old.images.map(item=>[item.key,item]));
+  const textOnly=old.images.length>0&&old.images.every(item=>!item.enabled);
+  for(const [i,item] of next.images.entries()){
+    const prior=previous.get(item.key);
+    item.enabled=prior?prior.enabled:!textOnly;
+    if(!prior||prior.mtime!==item.mtime)continue;
+    // A renumbered figure must never carry the previous snapshot's number.
+    // Only reuse actual image bytes, never a deleted link's error/phase.
+    if(prior.cached){
+      item.cached={number:i+1,url:prior.cached.url};
+      item.origin=prior.substituted?'本地补图':'复用快照';
+    }
+    if(prior.substituted){
+      item.substituted=true;
+      item.replacement=prior.replacement;
+    }
+  }
+  return next;
 }
 
 function bodyText(note) {
@@ -379,7 +410,7 @@ function itemDetail(item){
 
 function imageReport(note){
   // Keep the report local, with no body, prompt, credentials, paths or URL parameters.
-  const lines=['Margin Chat 1.5.1 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
+  const lines=['Margin Chat 1.5.2 · '+(note.cacheOnly?'仅用缓存':'允许补下载')];
   for(const [i,item] of note.images.entries()){
     if(!item.remote||!item.enabled)continue;
     const issue=item.error?.match(/HTTP [0-9]{3}|ERR_[A-Z_]+|超时|图像解码失败|没有可读取的缓存/g);
@@ -1130,7 +1161,7 @@ class Panel extends ItemView {
     const composer=el(root,'div','mc-compose');
     this.attachmentBar=el(composer,'div','mc-attachment-actions');
     this.reattachBtn=button(this.attachmentBar,'本轮附原文和图片',()=>{
-      if(this.run||!this.bundle)return;
+      if(this.run||!this.history.length)return;
       this.reattach=!this.reattach;this.update();
     },'mc-reattach','square');
     this.input=el(composer,'textarea');this.input.rows=3;this.input.placeholder='输入问题，Enter 发送…';
@@ -1165,6 +1196,44 @@ class Panel extends ItemView {
     if(note)for(const [name,q] of prompts)button(this.start,name,()=>{this.input.value=q;this.input.focus();},'mc-suggest','corner-down-right');
     this.drawContext();this.update();
   }
+  async latestNote(){
+    const note=this.note;
+    if(!note||note.selection)return note;
+    // Copy/attach always target the displayed note, not another active tab.
+    const live=this.plugin.capture(false,note.source);
+    if(live?.source===note.source&&!live.selection)return live;
+    // If the note is no longer open, read its current saved contents.
+    const file=this.app.vault?.getAbstractFileByPath(note.source);
+    if(file?.extension==='md'&&this.app.vault.read)
+      return parseNote(this.app,file,await this.app.vault.read(file));
+    throw Error('无法读取已附笔记的最新内容，请打开该笔记后刷新。');
+  }
+  applyContext(fresh,explicit=false){
+    const old=this.note;
+    if(!old||!fresh)return;
+    if(!explicit&&sameSnapshot(old,fresh))return;
+    const next=reconcileNote(old,fresh);
+    if(old.source!==next.source&&!this.history.length){
+      const draft=this.input.value;this.reset(next);this.input.value=draft;
+      return;
+    }
+    this.note=next;
+    this.bundle=null;
+    this.copyOptions.replaceChildren();
+    // An explicit refresh in an existing conversation prepares fresh context
+    // for the next turn; copying alone must not opt into re-sending material.
+    if(explicit&&this.history.length)this.reattach=true;
+    this.drawContext();this.update();
+  }
+  async refreshContext(){
+    if(this.run||!this.note)return;
+    // Before the first turn the refresh button can attach the current tab.
+    // After a conversation starts it only reloads the existing note.
+    const fresh=this.history.length
+      ?this.plugin.capture(true,this.note.source)
+      :this.plugin.capture(false)||this.plugin.capture(true,this.note.source);
+    this.applyContext(fresh,true);
+  }
   paintTile(i){
     const item=this.note?.images[i],tile=this.tiles?.[i];
     if(!item||!tile)return;
@@ -1193,10 +1262,9 @@ class Panel extends ItemView {
     }
     const title=el(row,'strong','mc-title',n.title); title.title=n.source;
     button(row,'预览正文与配图',()=>new Preview(this.app,n,()=>{if(this.note===n)this.drawContext();},!!this.bundle).open(),'mc-flat mc-square','eye');
-    if(!this.bundle){
-      button(row,'重新载入当前笔记',()=>{const draft=this.input.value,fresh=this.plugin.capture(true);fresh.cacheOnly=n.cacheOnly;this.reset(fresh);this.input.value=draft;},'mc-flat mc-square','refresh-cw');
+    button(row,this.history.length?'重新载入本对话笔记':'重新载入当前笔记',()=>this.refreshContext(),'mc-flat mc-square','refresh-cw');
+    if(!this.history.length)
       button(row,'移除笔记',()=>{const draft=this.input.value;this.reset(null);this.input.value=draft;},'mc-flat mc-square','x');
-    }
     const stats=el(box,'div','mc-row');
     const info=hint(stats,'');
     const counter=()=>info.textContent=(n.selection?'选区':'全文')+' · '+bodyText(n).length.toLocaleString()+' 字符 · 已选 '+n.images.filter(p=>p.enabled).length+'/'+n.images.length+' 图'+(this.bundle?' · 已锁定':'');
@@ -1231,7 +1299,8 @@ class Panel extends ItemView {
       const warn=el(box,'div','mc-warning','跳过 '+n.issues.length+' 处嵌入 · 点眼睛查看');
       warn.title=n.issues.join('\n');
     }
-    if(!this.bundle)hint(box,'固定快照 · 编辑或切换笔记后点刷新');
+    if(!this.bundle)hint(box,n.selection?'选区快照 · 刷新可载入全文':'正文与图片按最新笔记同步 · 可手动刷新');
+    else hint(box,'已发送资料 · 刷新可更新本轮附件');
   }
   update(){
     const cfg=profile(this.plugin.settings),busy=!!this.run;
@@ -1242,10 +1311,10 @@ class Panel extends ItemView {
     setIcon(this.send.firstElementChild,busy?'square':'arrow-up');
     this.input.disabled=busy;this.copyBtn.disabled=busy||!this.note;this.copyOptions.inert=busy;
     this.attachmentBar.hidden=!this.note;
-    this.reattachBtn.disabled=busy||!this.bundle;
-    const selected=!!this.note&&(!this.bundle||this.reattach);
-    const label=this.bundle?
-      (this.bundle.pictures.length?'本轮附原文和图片':'本轮附原文'):
+    this.reattachBtn.disabled=busy||!this.history.length;
+    const selected=!!this.note&&(!this.history.length||this.reattach);
+    const label=this.history.length?
+      (this.note?.images.some(i=>i.enabled)?'本轮附原文和图片':'本轮附原文'):
       '首轮自动附上已选资料';
     this.reattachBtn.lastElementChild.textContent=label;
     this.reattachBtn.title=label;
@@ -1303,7 +1372,13 @@ class Panel extends ItemView {
     const progress=t=>this.status.textContent=t;
     let mine,reply,problem='';
     try{
-      const bundle=this.bundle||await prepare(this.app,this.note,web,ctrl.signal,progress,i=>this.paintTile(i));
+      const attach=!this.history.length||this.reattach;
+      if(this.note&&(web||attach)){
+        const latest=await this.latestNote();
+        ctrl.signal.throwIfAborted();
+        this.applyContext(latest);
+      }
+      const bundle=(web||attach)?(this.bundle||await prepare(this.app,this.note,web,ctrl.signal,progress,i=>this.paintTile(i))):null;
       ctrl.signal.throwIfAborted();
       if(web){
         progress('正在复制到剪贴板…');
@@ -1311,7 +1386,6 @@ class Panel extends ItemView {
         ctrl.signal.throwIfAborted();
         this.showCopyOptions(clip,bundle.pictures.length);return;
       }
-      const attach=!this.bundle||this.reattach;
       const sent=attach?bundle:{text:'',pictures:[],omitted:true};
       this.start.hidden=true;
       mine=this.bubble('我',question);this.input.value='';
@@ -1331,7 +1405,7 @@ class Panel extends ItemView {
       this.session=session;
       this.responseId=cfg.continueOnServer?meta.id:null;
       this.reattach=false;
-      if(this.note)this.bundle=bundle;
+      if(this.note&&attach)this.bundle=bundle;
       void reply.view.set(result,true);
     }catch(e){
       problem=ctrl.signal.aborted?'已停止，本次未加入历史。':e.message;
@@ -1361,6 +1435,13 @@ class MarginChat extends Plugin {
     const saved=await this.loadData();
     this.settings=saved && Object.hasOwn(presets,saved.provider)&&saved.profiles?saved:{...defaults};
     this.registerView(TYPE,leaf=>new Panel(leaf,this));
+    const ws=this.app.workspace;
+    this.registerEvent(ws.on('active-leaf-change',leaf=>{
+      if(leaf?.view instanceof MarkdownView)this.lastMarkdownView=leaf.view;
+    }));
+    this.registerEvent(ws.on('editor-change',(_editor,info)=>{
+      if(info instanceof MarkdownView)this.lastMarkdownView=info;
+    }));
     this.addSettingTab(new Preferences(this));
     this.addRibbonIcon('messages-square','打开 Margin Chat',()=>this.show());
     this.register(()=>imageSessions.delete(this.app));
@@ -1390,17 +1471,29 @@ class MarginChat extends Plugin {
     }});
   }
   getKey(base){return this.app.secretStorage.getSecret(secretId(base))||'';}
-  capture(required=false){
+  capture(required=false,source=null){
     const ws=this.app.workspace;
     const active=ws.getActiveViewOfType(MarkdownView);
-    const file=active?.file||ws.getActiveFile();
-    if(file?.extension==='md'){
-      // Sidebar focus can temporarily clear activeEditor.
-      const view=active||ws.getLeavesOfType('markdown').map(l=>l.view)
-        .find(v=>v instanceof MarkdownView && v.file===file);
-      if(view)return parseNote(this.app,file,view.getViewData());
-      const info=ws.activeEditor;
-      if(info?.editor && info.file===file)return parseNote(this.app,file,info.editor.getValue());
+    const info=ws.activeEditor;
+    const views=ws.getLeavesOfType('markdown').map(l=>l.view).filter(v=>v instanceof MarkdownView);
+    const recent=ws.getMostRecentLeaf?.()?.view;
+    const last=views.includes(this.lastMarkdownView)?this.lastMarkdownView:null;
+    const target=source||active?.file?.path||info?.file?.path||ws.getActiveFile()?.path||last?.file?.path||(views.includes(recent)?recent?.file?.path:null);
+    const matches=v=>v?.file?.extension==='md'&&v.file.path===target;
+    const candidates=[active,info,last,recent,...views];
+    // Obsidian can keep multiple views of one file open. Prefer the active
+    // editor or last interacted markdown view, not an arbitrary first leaf.
+    for(const view of candidates){
+      if(!matches(view)||(view===recent&&view!==active&&view!==info&&!views.includes(view)))continue;
+      const inEditor=view.getMode?.()!=='preview';
+      if(inEditor&&typeof view.editor?.getValue==='function'){
+        const raw=view.editor.getValue();
+        if(typeof raw==='string')return parseNote(this.app,view.file,raw);
+      }
+      if(typeof view.getViewData==='function'){
+        const raw=view.getViewData();
+        if(typeof raw==='string')return parseNote(this.app,view.file,raw);
+      }
     }
     if(required)throw Error('请先打开 Markdown 笔记，或在笔记中执行「用当前笔记新建对话」。');
     return null;
